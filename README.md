@@ -10,6 +10,11 @@
 ![Platform](https://img.shields.io/badge/Linux-x86__64%20%7C%20aarch64-a78bfa?logo=linux&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-dea584?logo=rust&logoColor=white)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img src="docs/screenshot-light.png" alt="YujuToolBox 界面：选中「SSH 端口」时预览将执行的命令与配置差异">
+</picture>
+
 </div>
 
 ## ✨ 亮点
