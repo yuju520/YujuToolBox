@@ -1,0 +1,24 @@
+[package]
+name = "yuju"
+version = "2026.12.7"
+edition = "2024"
+rust-version = "1.88"
+description = "Linux 运维工具箱：系统设置、网络调优、SSH 安全、测试脚本、Docker 与 AI 工具管理（Ratatui TUI）"
+repository = "https://github.com/yuju520/YujuToolBox"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+nix = { version = "0.32.0", features = ["feature", "fs", "signal", "user", "net", "process", "poll", "term"] }
+ratatui = "0.30"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+unicode-width = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"
+

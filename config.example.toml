@@ -1,0 +1,19 @@
+# yuju 配置示例：复制到 ~/.config/yuju/config.toml
+# 也可以运行 `yuju config --init` 生成默认配置。所有字段都可省略。
+
+# 概览刷新间隔（毫秒，250–10000）
+refresh_ms = 1000
+
+# 界面主题：auto（自动探测终端深浅色）| dark | light
+# 也可用 `yuju --theme light` 或环境变量 YUJU_THEME 临时指定；运行中按 T 切换
+theme = "auto"
+
+# 界面语言：zh（中文，默认）或 en（English）；运行中按 L 或点击左下角的语言切换，
+# 切换后的选择保存在 ~/.config/yuju/language，并优先于这里的设置
+language = "zh"
+
+[network]
+# 启动时在后台查询出口 IPv4/IPv6、运营商、时区与国家（访问 ipinfo.io、api6.ipify.org，需要 curl）。
+# 用于概览显示，以及「时区 auto」「对齐时区」「安装 Docker 自动选源」等功能。
+# 不希望联网查询时设为 false：概览只显示本机网卡地址，上述自动选择需手动指定。
+lookup_public_ip = true
