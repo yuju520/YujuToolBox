@@ -199,7 +199,13 @@ fn plan(ctx: &Ctx, input: &str) -> Result<Plan, String> {
             _ => "关闭密码登录".to_string(),
         };
         let (user, addr) = (ctx.user.name.clone(), system::server_addr(ctx));
-        let result = sshd::change(ctx, &mut sshd_plan, &edits, true).map(|_| {
+        let result = sshd::change(ctx, &mut sshd_plan, &edits, true).map(|undo| {
+            // 新端口没有监听时还原全部 sshd 修改（包括关闭密码登录），保持原来的登录方式
+            if let Some(port) = new_port
+                && !undo.is_empty()
+            {
+                sshd_plan.run(sshd::verify_listening(port, undo));
+            }
             sshd_plan.run(sshd::show_effective(&[
                 "port",
                 "passwordauthentication",
@@ -253,19 +259,27 @@ fn plan(ctx: &Ctx, input: &str) -> Result<Plan, String> {
         for s in &skipped {
             report::warn(out, s);
         }
+        use crate::i18n::pick;
         let mut todo = Vec::new();
         if let Some(port) = new_port {
-            todo.push(format!(
-                "新的 SSH 端口为 {port}：先在安全组放行，并在新终端测试登录，成功后再断开当前连接"
+            todo.push(pick(
+                format!("新的 SSH 端口为 {port}：先在安全组放行，并在新终端测试登录，成功后再断开当前连接"),
+                format!("The new SSH port is {port}: allow it in the security group and test logging in from a new terminal before disconnecting"),
             ));
         }
         if keygen {
-            todo.push("确认已保存终端中显示的私钥（只显示一次）".to_string());
+            todo.push(
+                pick(
+                    "确认已保存终端中显示的私钥（只显示一次）",
+                    "Make sure you saved the private key shown in the terminal (shown only once)",
+                )
+                .to_string(),
+            );
         }
         let reboot = std::path::Path::new("/var/run/reboot-required").exists();
         if !todo.is_empty() {
             out(String::new());
-            report::warn(out, "接下来请处理：");
+            report::warn(out, pick("接下来请处理：", "Next, please:"));
             for (i, t) in todo.iter().enumerate() {
                 report::info(out, format!("{}. {t}", i + 1));
             }
@@ -286,8 +300,9 @@ fn plan(ctx: &Ctx, input: &str) -> Result<Plan, String> {
         total.note("本次会改变 SSH 登录方式，执行后请按以下提示操作，否则可能无法再登录服务器：");
     }
     if let Some(port) = new_port {
-        total.note(format!(
-            "SSH 端口将改为 {port}：先在安全组放行，用新端口测试登录成功后再断开当前连接"
+        total.note(crate::i18n::pick(
+            format!("SSH 端口将改为 {port}：先在安全组放行，用新端口测试登录成功后再断开当前连接"),
+            format!("The SSH port will change to {port}: allow it in the security group, and disconnect only after logging in on the new port works"),
         ));
     }
     if key_added {

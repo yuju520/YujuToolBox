@@ -23,11 +23,16 @@ fn help_lists_subcommands() {
 #[test]
 fn status_json_is_valid() {
     let out = yuju().args(["status", "--json"]).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let code = out.status.code().unwrap();
+    assert!(code == 0 || code == 2, "{}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(v["snapshot"]["cpu_cores"].as_u64().unwrap() >= 1);
     assert!(v["snapshot"]["mem"]["total"].as_u64().unwrap() > 0);
-    assert!(v["hints"].as_array().is_some_and(|h| !h.is_empty()));
+    let hints = v["hints"].as_array().unwrap();
+    assert!(!hints.is_empty());
+    // 与文本输出相同：存在严重问题时退出码为 2
+    let crit = hints.iter().any(|h| h["level"] == "Crit");
+    assert_eq!(code == 2, crit, "{hints:?}");
 }
 
 #[test]
@@ -67,7 +72,7 @@ fn plan_prints_commands_without_running() {
     let out = yuju().args(["plan", "bench.ipquality"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("-o \"$tmp\" IP.Check.Place"), "{text}");
+    assert!(text.contains("-o \"$tmp\" https://IP.Check.Place"), "{text}");
     assert!(text.contains("外部脚本"), "{text}");
     // 未知功能与无效输入报错
     assert!(!yuju().args(["plan", "nope"]).output().unwrap().status.success());
@@ -85,6 +90,24 @@ fn run_dry_run_does_not_change_system() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("演练模式"), "{text}");
     assert!(text.contains("/etc/gai.conf"), "{text}");
+}
+
+#[test]
+fn dry_run_also_covers_self_management() {
+    // 不经过执行计划的子命令在演练模式下也不做修改
+    let dir = std::env::temp_dir().join(format!("yuju-it-dry-{}", std::process::id()));
+    let path = dir.join("config.toml");
+    let out = yuju()
+        .args(["--dry-run", "config", "--init", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("演练模式"));
+    assert!(!path.exists() && !dir.exists());
+    let out = yuju().args(["--dry-run", "install"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("[演练模式] 将把"));
 }
 
 #[test]

@@ -12,7 +12,7 @@ use super::app::{App, Focus, Hit, ListKind, Modal, PAGE_KEYS, PAGES, Page, Tab};
 use super::theme::Theme;
 use super::widgets;
 use crate::exec::{ExecMode, Job, JobStatus, Privilege, Step};
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_str};
 use crate::ops::{self, Input, Plan, Risk};
 use crate::pkg::CATALOG;
 use crate::system::{Snapshot, human_bytes, human_duration, human_rate};
@@ -2038,13 +2038,20 @@ pub(super) fn draw_output(f: &mut Frame, t: &Theme, job: Option<&Job>, scroll: u
     let inner_h = inner.height as usize;
     // 长行按宽度折行（续行缩进两格），滚动按折行后的行数计算
     // 命令输出中保留的颜色按主题配色显示
-    let rows: Vec<Vec<(String, Style)>> = job
-        .lines
+    // 输出超过保留上限时，开头注明省略了多少行
+    let dropped = (job.dropped > 0).then(|| {
+        crate::i18n::pick(
+            format!("…（输出较长，最早的 {} 行未保留）", job.dropped),
+            format!("… (long output: the earliest {} lines were not kept)", job.dropped),
+        )
+    });
+    let rows: Vec<Vec<(String, Style)>> = dropped
         .iter()
-        .flat_map(|l| {
+        .map(|d| vec![(d.clone(), dim(t))])
+        .chain(job.lines.iter().flat_map(|l| {
             let base = output_style(t, &crate::exec::plain(l));
             wrap_spans(ansi_spans(t, l, base), inner.width.max(4) as usize, base)
-        })
+        }))
         .collect();
     // 运行中较长时间没有新输出（例如等待服务启动）：最后一行显示「仍在执行」，
     // 避免用户以为卡住而退出
@@ -2188,11 +2195,17 @@ fn output_style(t: &Theme, l: &str) -> Style {
         Style::default().fg(t.red).bold()
     } else if l.starts_with("──") {
         Style::default().fg(t.yellow).bold()
-    } else if l.contains('✘') || l.starts_with("错误") || l.starts_with("E: ") || l.starts_with("   原因") {
+    } else if l.contains('✘')
+        || l.starts_with("错误")
+        || l.starts_with("Error: ")
+        || l.starts_with("E: ")
+        || l.starts_with("   原因")
+        || l.starts_with("   Reason: ")
+    {
         Style::default().fg(t.red)
     } else if l.starts_with('✔') {
         Style::default().fg(t.green)
-    } else if l.starts_with("! ") || l.starts_with("   说明") {
+    } else if l.starts_with("! ") || l.starts_with("   说明") || l.starts_with("   Note: ") {
         Style::default().fg(t.yellow)
     } else {
         Style::default().fg(t.fg)
@@ -2503,7 +2516,7 @@ pub(super) fn plan_lines<'a>(app: &App, plan: &Plan) -> Vec<Line<'a>> {
     if !plan.notes.is_empty() {
         lines.push(Line::from(""));
         for n in &plan.notes {
-            lines.push(Line::styled(format!("! {n}"), Style::default().fg(t.yellow)));
+            lines.push(Line::styled(format!("! {}", tr_str(n)), Style::default().fg(t.yellow)));
         }
     }
     lines
@@ -3041,7 +3054,7 @@ fn draw_confirm(f: &mut Frame, app: &App, id: &str, plan: &Plan, mode: ExecMode,
     let max_h = f.area().height.saturating_sub(2);
     let mut tail: Vec<Line> = vec![Line::from("")];
     for n in &plan.notes {
-        tail.push(Line::styled(format!("! {n}"), Style::default().fg(color)));
+        tail.push(Line::styled(format!("! {}", tr_str(n)), Style::default().fg(color)));
     }
     let mode_note = match mode {
         ExecMode::Background => tr("在后台执行，输出显示在下方终端，也可在「执行记录」页查看。"),
@@ -3065,11 +3078,15 @@ fn draw_confirm(f: &mut Frame, app: &App, id: &str, plan: &Plan, mode: ExecMode,
         .iter()
         .map(|l| l.width().max(1).div_ceil(text_w.max(1)) as u16)
         .sum();
-    // 命令在下方的模拟终端中已经列出，确认框只写名称与注意事项
-    let mut lines = vec![Line::from(Span::styled(
-        item.name().to_string(),
-        Style::default().fg(t.title).bold(),
-    ))];
+    // 命令在下方的模拟终端中已经列出，确认框只写名称与注意事项；
+    // 屏幕放不下时注意事项可能被截掉，它们也列在下方命令的末尾
+    let mut lines = vec![
+        Line::from(Span::styled(
+            item.name().to_string(),
+            Style::default().fg(t.title).bold(),
+        )),
+        Line::styled(tr("PgUp / PgDn 或滚轮翻看下方将执行的命令与注意事项"), dim(t)),
+    ];
     let body_h = lines.len() as u16;
     lines.extend(tail);
     let height = (body_h + tail_h + 2).min(max_h);
@@ -3296,9 +3313,14 @@ fn draw_language(f: &mut Frame, app: &App, selected_idx: usize, first_run: bool,
         Style::default().fg(t.title).bold(),
     ))];
     if first_run {
+        // 按实际状态说明：查询中、配置中已关闭、查询失败
         let hint = match &country {
             Some(c) => format!("按服务器位置推荐 · Recommended for server location: {c}"),
-            None => "正在查询服务器位置… · Detecting server location…".to_string(),
+            None if app.public_pending() => "正在查询服务器位置… · Detecting server location…".to_string(),
+            None if !app.config.network.lookup_public_ip => {
+                "未查询服务器位置（配置中已关闭）· Server location lookup is off".to_string()
+            }
+            None => "无法获取服务器位置 · Server location unavailable".to_string(),
         };
         head.push(Line::from(Span::styled(hint, dim(t))));
     }
@@ -4483,6 +4505,61 @@ mod tests {
         let cell = &backend[(r.x, r.y)];
         assert_eq!(cell.bg, a.theme.hover);
         assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+    }
+
+    /// 首次使用的语言选择按出口 IP 查询的实际状态说明：关闭、查询中、失败。
+    #[test]
+    fn language_dialog_reports_lookup_state() {
+        let mut a = app();
+        a.start_welcome(true, false);
+        let out = render(&a, 120, 30);
+        assert!(out.contains("未查询服务器位置（配置中已关闭）"), "{out}");
+        assert!(!out.contains("正在查询服务器位置"), "{out}");
+        a.config.network.lookup_public_ip = true;
+        let out = render(&a, 120, 30);
+        assert!(out.contains("无法获取服务器位置"), "{out}");
+        a.public_rx_for_test();
+        let out = render(&a, 120, 30);
+        assert!(out.contains("正在查询服务器位置"), "{out}");
+    }
+
+    /// 英文界面：确认框里的关键风险提示与搜索结果的位置都显示英文。
+    #[test]
+    fn english_confirm_notes_and_search_path() {
+        use crate::i18n::{Lang, set_lang};
+        set_lang(Lang::En);
+        let mut a = app();
+        let item = crate::ops::find("sys.ssh_port").unwrap();
+        assert!(a.prepare_for_test(item, "40000").is_none());
+        let out = render(&a, 140, 42);
+        let hits = crate::ui::app::search("Health check");
+        set_lang(Lang::Zh);
+        assert!(out.contains("Do not close this connection!"), "{out}");
+        assert!(!out.contains("不要关闭当前连接"), "{out}");
+        let hit = hits.first().expect("found");
+        assert!(
+            !hit.path.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "{}",
+            hit.path
+        );
+    }
+
+    /// 确认框打开时，下方终端显示即将执行的计划，PgDn 与滚轮可以翻看。
+    #[test]
+    fn confirm_dialog_can_scroll_the_plan() {
+        let mut a = app();
+        a.handle_key(key(KeyCode::Char('1')));
+        let Some(item) = crate::ops::find("sys.ssh_port") else {
+            panic!()
+        };
+        assert!(a.prepare_for_test(item, "40000").is_none());
+        assert_eq!(a.page_state().scroll, 0);
+        a.handle_key(key(KeyCode::PageDown));
+        assert!(matches!(a.modal, Some(Modal::Confirm { .. })), "PgDn 不关闭确认框");
+        assert!(a.page_state().scroll > 0, "PgDn 翻看下方的计划");
+        a.handle_key(key(KeyCode::Home));
+        assert_eq!(a.page_state().scroll, 0);
+        assert!(!a.showing_output());
     }
 
     /// 所有流量框都写累计流量：写在速率右侧，放不下时写在上边框右侧。

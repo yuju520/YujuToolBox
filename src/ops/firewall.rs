@@ -100,7 +100,8 @@ impl Conf {
     }
 }
 
-fn ufw_active(ctx: &Ctx) -> bool {
+/// ufw 已安装且已启用（/etc/ufw/ufw.conf 中 ENABLED=yes）。
+pub fn ufw_active(ctx: &Ctx) -> bool {
     ctx.has("ufw") && super::conf_value(&ctx.read("/etc/ufw/ufw.conf"), "ENABLED").as_deref() == Some("yes")
 }
 
@@ -156,6 +157,10 @@ fn close_items(ctx: &Ctx) -> Result<Vec<PickItem>, String> {
 }
 
 /// nftables / iptables 的规则脚本：不带参数时加载规则，`stop` 时移除 yuju 的规则。
+///
+/// 加载顺序保证中途失败时不会只生效一部分规则：nftables 在同一个事务中替换整张表
+/// （失败时原来的规则不变）；iptables 先建好整条链再接入 INPUT。两种后端都在新规则
+/// 加载成功后才移除另一种后端的旧规则，失败时脚本以非零状态退出。
 pub fn script(backend: &str, allow: &[String]) -> String {
     let split = |proto: &str| -> Vec<String> {
         allow
@@ -167,36 +172,38 @@ pub fn script(backend: &str, allow: &[String]) -> String {
     let mut s = String::from(
         "#!/bin/sh\n# 由 yuju 生成（系统安全 → 系统防火墙），请勿手动修改；放行的端口记录在 /etc/yuju/firewall.conf\n",
     );
-    // 两种后端的移除命令都执行，切换后端时不会留下旧规则
     s.push_str(
-        "stop() {\n  command -v nft >/dev/null 2>&1 && nft delete table inet yuju 2>/dev/null\n  for ipt in iptables ip6tables; do\n    command -v $ipt >/dev/null 2>&1 || continue\n    $ipt -D INPUT -j YUJU-INPUT 2>/dev/null\n    $ipt -F YUJU-INPUT 2>/dev/null\n    $ipt -X YUJU-INPUT 2>/dev/null\n  done\n  return 0\n}\n[ \"$1\" = stop ] && { stop; exit 0; }\nstop\n",
+        "stop_nft() {\n  command -v nft >/dev/null 2>&1 && nft delete table inet yuju 2>/dev/null\n  return 0\n}\nstop_ipt() {\n  for ipt in iptables ip6tables; do\n    command -v $ipt >/dev/null 2>&1 || continue\n    $ipt -D INPUT -j YUJU-INPUT 2>/dev/null\n    $ipt -F YUJU-INPUT 2>/dev/null\n    $ipt -X YUJU-INPUT 2>/dev/null\n  done\n  return 0\n}\n[ \"$1\" = stop ] && { stop_nft; stop_ipt; exit 0; }\n",
     );
     if backend == "nftables" {
         let set = |v: &[String]| v.join(", ");
-        s.push_str("nft -f - <<'NFT'\ntable inet yuju {\n  chain input {\n    type filter hook input priority 0; policy drop;\n    ct state established,related accept\n    ct state invalid drop\n    iif lo accept\n    meta l4proto { icmp, ipv6-icmp } accept\n    # DHCP 客户端与 Docker 容器访问宿主机\n    udp dport { 68, 546 } accept\n    iifname \"docker0\" accept\n    iifname \"br-*\" accept\n");
+        // 先声明表（不存在时创建）再删除，然后重建：三步在同一个事务中完成
+        s.push_str("nft -f - <<'NFT' || exit 1\ntable inet yuju\ndelete table inet yuju\ntable inet yuju {\n  chain input {\n    type filter hook input priority 0; policy drop;\n    ct state established,related accept\n    ct state invalid drop\n    iif lo accept\n    meta l4proto { icmp, ipv6-icmp } accept\n    # DHCP 客户端与 Docker 容器访问宿主机\n    udp dport { 68, 546 } accept\n    iifname \"docker0\" accept\n    iifname \"br-*\" accept\n");
         if !tcp.is_empty() {
             s.push_str(&format!("    tcp dport {{ {} }} accept\n", set(&tcp)));
         }
         if !udp.is_empty() {
             s.push_str(&format!("    udp dport {{ {} }} accept\n", set(&udp)));
         }
-        s.push_str("  }\n}\nNFT\n");
+        s.push_str("  }\n}\nNFT\n# 从 iptables 切换过来时移除旧规则\nstop_ipt\n");
     } else {
-        s.push_str("for ipt in iptables ip6tables; do\n  command -v $ipt >/dev/null 2>&1 || continue\n  $ipt -N YUJU-INPUT\n  $ipt -I INPUT 1 -j YUJU-INPUT\n  r() { $ipt -A YUJU-INPUT \"$@\"; }\n  r -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n  r -m conntrack --ctstate INVALID -j DROP\n  r -i lo -j ACCEPT\n  if [ $ipt = iptables ]; then r -p icmp -j ACCEPT; else r -p ipv6-icmp -j ACCEPT; fi\n  r -p udp --dport 68 -j ACCEPT\n  r -p udp --dport 546 -j ACCEPT\n  r -i docker0 -j ACCEPT\n  r -i br-+ -j ACCEPT\n");
+        s.push_str("stop_ipt\nloaded=0\nfor ipt in iptables ip6tables; do\n  command -v $ipt >/dev/null 2>&1 || continue\n  # 内核没有对应的协议栈或模块（如关闭了 IPv6）时跳过\n  $ipt -S INPUT >/dev/null 2>&1 || continue\n  $ipt -N YUJU-INPUT || exit 1\n  r() { $ipt -A YUJU-INPUT \"$@\" || exit 1; }\n  r -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n  r -m conntrack --ctstate INVALID -j DROP\n  r -i lo -j ACCEPT\n  if [ $ipt = iptables ]; then r -p icmp -j ACCEPT; else r -p ipv6-icmp -j ACCEPT; fi\n  r -p udp --dport 68 -j ACCEPT\n  r -p udp --dport 546 -j ACCEPT\n  r -i docker0 -j ACCEPT\n  r -i br-+ -j ACCEPT\n");
         for p in &tcp {
             s.push_str(&format!("  r -p tcp --dport {} -j ACCEPT\n", p.replace('-', ":")));
         }
         for p in &udp {
             s.push_str(&format!("  r -p udp --dport {} -j ACCEPT\n", p.replace('-', ":")));
         }
-        s.push_str("  r -j DROP\ndone\n");
+        s.push_str("  r -j DROP\n  # 整条链建好后再接入 INPUT\n  $ipt -I INPUT 1 -j YUJU-INPUT || exit 1\n  [ $ipt = iptables ] && loaded=1\ndone\n[ $loaded = 1 ] || { echo \"iptables 无法使用，防火墙规则没有加载\" >&2; exit 1; }\n# 从 nftables 切换过来时移除旧规则\nstop_nft\n");
     }
     s
 }
 
+/// 开机加载规则的服务。修改规则时用 reload（只执行加载脚本，不先移除旧规则），
+/// nftables 后端因此可以原子替换。
 pub fn unit() -> String {
     format!(
-        "[Unit]\nDescription=yuju firewall\nWants=network-pre.target\nBefore=network-pre.target\nDefaultDependencies=no\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/sh {SCRIPT}\nExecStop=/bin/sh {SCRIPT} stop\n\n[Install]\nWantedBy=multi-user.target\n"
+        "[Unit]\nDescription=yuju firewall\nWants=network-pre.target\nBefore=network-pre.target\nDefaultDependencies=no\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/sh {SCRIPT}\nExecReload=/bin/sh {SCRIPT}\nExecStop=/bin/sh {SCRIPT} stop\n\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 
@@ -219,32 +226,31 @@ fn stop_script_rules(ctx: &Ctx, p: &mut Plan) {
     }
 }
 
-/// 按 `conf` 生成并加载规则。
+/// 按 `conf` 生成并加载规则。状态文件在规则加载成功后才写入，加载失败时仍记录原来的状态。
 fn apply(ctx: &Ctx, p: &mut Plan, conf: &Conf, previous: Option<&str>) {
     let backend = conf.backend.as_deref().unwrap_or("nftables");
-    p.run(CommandSpec::write_file(CONF, conf.render()));
     if backend == "ufw" {
-        if matches!(previous, Some("nftables" | "iptables")) {
-            stop_script_rules(ctx, p);
-        }
         p.run(CommandSpec::new("ufw", ["default", "deny", "incoming"]).root());
         p.run(CommandSpec::new("ufw", ["default", "allow", "outgoing"]).root());
         for a in &conf.allow {
             p.run(CommandSpec::new("ufw", ["allow", &a.replace('-', ":")]).root());
         }
         p.run(CommandSpec::new("ufw", ["--force", "enable"]).root());
+        // ufw 启用成功后再移除原来的 nftables / iptables 规则
+        if matches!(previous, Some("nftables" | "iptables")) {
+            stop_script_rules(ctx, p);
+        }
+        p.run(CommandSpec::write_file(CONF, conf.render()));
         return;
-    }
-    if previous == Some("ufw") || ufw_active(ctx) {
-        p.run(CommandSpec::new("ufw", ["--force", "disable"]).root().allow_fail());
     }
     p.run(CommandSpec::write_file(SCRIPT, script(backend, &conf.allow)));
     if ctx.systemd {
         p.run(CommandSpec::write_file(UNIT, unit()));
         p.run(CommandSpec::new("systemctl", ["daemon-reload"]).root());
         p.run(CommandSpec::new("systemctl", ["enable", UNIT_NAME]).root());
+        // 已在运行时只重新执行加载脚本（reload），不先移除旧规则
         p.run(
-            CommandSpec::new("systemctl", ["restart", UNIT_NAME])
+            CommandSpec::new("systemctl", ["reload-or-restart", UNIT_NAME])
                 .root()
                 .label("加载防火墙规则"),
         );
@@ -252,6 +258,11 @@ fn apply(ctx: &Ctx, p: &mut Plan, conf: &Conf, previous: Option<&str>) {
         p.run(CommandSpec::new("sh", [SCRIPT]).root().label("加载防火墙规则"));
         p.note("没有 systemd：规则重启后不会自动加载，请把 sh /etc/yuju/firewall.sh 加入开机脚本");
     }
+    // 新规则加载成功后再停用 ufw
+    if previous == Some("ufw") || ufw_active(ctx) {
+        p.run(CommandSpec::new("ufw", ["--force", "disable"]).root().allow_fail());
+    }
+    p.run(CommandSpec::write_file(CONF, conf.render()));
 }
 
 /// 修改 SSH 端口时调用：yuju 启用了防火墙就同时放行新端口（ufw 的放行命令由调用方执行）。
@@ -316,23 +327,56 @@ fn plan(ctx: &Ctx, input: &str) -> Result<Plan, String> {
         };
         apply(ctx, &mut p, &new, current.as_deref());
         p.run(show(backend));
-        p.note(format!("默认拒绝所有入站连接，SSH 端口 {} 始终放行", ssh.join(" ")));
-        p.note(format!("放行的端口：{}", allow.join(" ")));
-        if current.as_deref().is_some_and(|c| c != backend) {
-            p.note(format!(
-                "将从 {} 切换到 {backend}，旧的规则会被移除",
-                current.unwrap_or_default()
+        // 确认框中的注意事项按界面语言生成
+        use crate::i18n::pick;
+        p.note(pick(
+            format!("默认拒绝所有入站连接，SSH 端口 {} 始终放行", ssh.join(" ")),
+            format!(
+                "All inbound connections are denied by default; SSH port {} is always allowed",
+                ssh.join(" ")
+            ),
+        ));
+        p.note(pick(
+            format!("放行的端口：{}", allow.join(" ")),
+            format!("Allowed ports: {}", allow.join(" ")),
+        ));
+        if let Some(c) = current.as_deref().filter(|c| *c != backend) {
+            p.note(pick(
+                format!("将从 {c} 切换到 {backend}，旧的规则会被移除"),
+                format!("Switching from {c} to {backend}; the old rules will be removed"),
             ));
         }
-        if backend == "ufw" && ctx.has("docker") {
-            p.note("Docker 发布的端口不经过 ufw 的入站规则，容器端口仍然可以从外部访问");
+        if ctx.has("docker") {
+            p.note(if backend == "ufw" {
+                "Docker 发布的端口不经过 ufw 的入站规则，容器端口仍然可以从外部访问"
+            } else {
+                "Docker 发布的端口（-p）经转发链进入容器，不经过这里的入站规则，容器端口仍然可以从外部访问"
+            });
         }
         p.note("云服务器的安全组是另一层防火墙，需要在控制台中另外放行");
         let ports = allow.clone();
         p.report(move |out| {
-            ok(out, format!("防火墙（{backend}）已启用"));
-            info(out, format!("放行的端口：{}", ports.join(" ")));
-            warn(out, "请新开一个终端确认 SSH 仍能登录，再关闭当前连接");
+            ok(
+                out,
+                pick(
+                    format!("防火墙（{backend}）已启用"),
+                    format!("Firewall ({backend}) enabled"),
+                ),
+            );
+            info(
+                out,
+                pick(
+                    format!("放行的端口：{}", ports.join(" ")),
+                    format!("Allowed ports: {}", ports.join(" ")),
+                ),
+            );
+            warn(
+                out,
+                pick(
+                    "请新开一个终端确认 SSH 仍能登录，再关闭当前连接",
+                    "Open a new terminal and confirm SSH login still works before closing this connection",
+                ),
+            );
             Ok(())
         });
         return Ok(p);
@@ -460,11 +504,26 @@ mod tests {
             "{s}"
         );
         assert!(!s.contains("flush ruleset"), "{s}");
+        // 同一个事务中替换整张表，加载失败时原来的规则不变；成功后才移除 iptables 的旧规则
+        assert!(
+            s.contains("nft -f - <<'NFT' || exit 1\ntable inet yuju\ndelete table inet yuju\ntable inet yuju {"),
+            "{s}"
+        );
+        assert!(
+            s.find("NFT\n# 从 iptables").unwrap() < s.rfind("stop_ipt").unwrap(),
+            "{s}"
+        );
         let i = script("iptables", &["22/tcp".into(), "8000-9000/tcp".into()]);
         assert!(
             i.contains("r -p tcp --dport 8000:9000 -j ACCEPT") && i.contains("r -j DROP"),
             "{i}"
         );
+        // 整条链建好后再接入 INPUT
+        assert!(
+            i.find("r -j DROP").unwrap() < i.find("-I INPUT 1 -j YUJU-INPUT").unwrap(),
+            "{i}"
+        );
+        assert!(i.contains("$ipt -S INPUT >/dev/null 2>&1 || continue"), "{i}");
     }
 
     #[test]
@@ -478,6 +537,12 @@ mod tests {
         assert!(t.contains("tcp dport { 2222, 80 } accept"), "{t}");
         assert!(
             t.contains("systemctl enable yuju-firewall.service") || !ctx.systemd,
+            "{t}"
+        );
+        assert!(t.contains("systemctl reload-or-restart yuju-firewall.service"), "{t}");
+        // 状态文件在规则加载成功后才写入
+        assert!(
+            t.find("reload-or-restart").unwrap() < t.find("allow=2222/tcp 80/tcp").unwrap(),
             "{t}"
         );
         // 未启用时不能放行 / 关闭

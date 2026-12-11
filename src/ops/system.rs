@@ -615,7 +615,8 @@ fn checkup(_: &Ctx, _: &str) -> Result<Plan, String> {
                 Level::Ok => ok(out, &h.text),
                 Level::Info => info(out, format!("· {}", h.text)),
                 Level::Warn => warn(out, &h.text),
-                Level::Crit => fail(out, &h.text),
+                // 体检发现的问题不是执行失败
+                Level::Crit => report::crit(out, &h.text),
             }
             if let Some(a) = &h.advice {
                 info(out, format!("  建议：{a}"));
@@ -1162,10 +1163,6 @@ fn swap(ctx: &Ctx, input: &str) -> Result<Plan, String> {
 
 // ─── SSH 端口 ───────────────────────────────────────────────────
 
-fn ufw_active(ctx: &Ctx) -> bool {
-    ctx.has("ufw") && conf_value(&ctx.read("/etc/ufw/ufw.conf"), "ENABLED").as_deref() == Some("yes")
-}
-
 fn selinux_enforcing(ctx: &Ctx) -> bool {
     ctx.read("/sys/fs/selinux/enforce").trim() == "1"
 }
@@ -1185,7 +1182,10 @@ pub fn random_port(taken: &[u16]) -> u16 {
 fn ssh_port(ctx: &Ctx, input: &str) -> Result<Plan, String> {
     let (port, mut p) = ssh_port_prepare(ctx, input)?;
     let port_s = port.to_string();
-    sshd::change(ctx, &mut p, &[Edit::Set("Port", &port_s)], true)?;
+    let undo = sshd::change(ctx, &mut p, &[Edit::Set("Port", &port_s)], true)?;
+    if !undo.is_empty() {
+        p.run(sshd::verify_listening(port, undo));
+    }
     p.run(sshd::show_effective(&["port"]));
     ssh_port_notes(&mut p);
     let (user, addr) = (ctx.user.name.clone(), server_addr(ctx));
@@ -1201,7 +1201,7 @@ pub fn server_addr(ctx: &Ctx) -> String {
     ctx.public
         .as_ref()
         .and_then(|p| p.ipv4.clone())
-        .unwrap_or_else(|| "服务器IP".into())
+        .unwrap_or_else(|| crate::i18n::pick("服务器IP", "SERVER_IP").into())
 }
 
 pub fn ssh_port_report(out: report::Out, port: u16, user: &str, addr: &str) {
@@ -1212,15 +1212,53 @@ pub fn ssh_port_report(out: report::Out, port: u16, user: &str, addr: &str) {
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
+    // 登录相关的提醒按界面语言输出：只读英文的用户也要能看懂
+    use crate::i18n::pick;
     if report::listening(port) {
-        ok(out, format!("sshd 已在新端口 {port} 上监听"));
+        ok(
+            out,
+            pick(
+                format!("sshd 已在新端口 {port} 上监听"),
+                format!("sshd is listening on the new port {port}"),
+            ),
+        );
     } else {
-        warn(out, format!("没有检测到端口 {port} 在监听，请查看上面 sshd -T 的输出"));
+        warn(
+            out,
+            pick(
+                format!("没有检测到端口 {port} 在监听，请查看上面 sshd -T 的输出"),
+                format!("Port {port} is not listening; check the sshd -T output above"),
+            ),
+        );
     }
-    warn(out, "现在不要断开当前连接！请按以下步骤确认：");
-    info(out, format!("1. 云服务器先在控制台的安全组 / 防火墙中放行 {port}/tcp"));
-    info(out, format!("2. 新开一个终端执行：ssh -p {port} {user}@{addr}"));
-    info(out, "3. 新端口能登录后，再关闭当前连接");
+    warn(
+        out,
+        pick(
+            "现在不要断开当前连接！请按以下步骤确认：",
+            "Do not disconnect yet! Confirm with these steps:",
+        ),
+    );
+    info(
+        out,
+        pick(
+            format!("1. 云服务器先在控制台的安全组 / 防火墙中放行 {port}/tcp"),
+            format!("1. On a cloud server, first allow {port}/tcp in the console's security group / firewall"),
+        ),
+    );
+    info(
+        out,
+        pick(
+            format!("2. 新开一个终端执行：ssh -p {port} {user}@{addr}"),
+            format!("2. In a new terminal run: ssh -p {port} {user}@{addr}"),
+        ),
+    );
+    info(
+        out,
+        pick(
+            "3. 新端口能登录后，再关闭当前连接",
+            "3. Close this connection only after logging in on the new port works",
+        ),
+    );
 }
 
 pub fn ssh_port_notes(p: &mut Plan) {
@@ -1257,7 +1295,7 @@ pub fn ssh_port_prepare(ctx: &Ctx, input: &str) -> Result<(u16, Plan), String> {
         current.iter().map(u16::to_string).collect::<Vec<_>>().join(",")
     ));
     let rule = format!("{port}/tcp");
-    if ufw_active(ctx) {
+    if super::firewall::ufw_active(ctx) {
         p.run(CommandSpec::new("ufw", ["allow", &rule]).root());
     }
     if ctx.active("firewalld") {
@@ -2201,15 +2239,34 @@ fn ssh_password(ctx: &Ctx, input: &str) -> Result<Plan, String> {
 }
 
 pub fn password_off_report(out: report::Out, user: &str, addr: &str) {
+    use crate::i18n::pick;
     ok(
         out,
-        "已关闭密码登录，只允许密钥登录（sshd 已重新加载，生效的配置见上方）",
+        pick(
+            "已关闭密码登录，只允许密钥登录（sshd 已重新加载，生效的配置见上方）",
+            "Password login is disabled; only key login is allowed (sshd reloaded, effective settings above)",
+        ),
     );
-    warn(out, "现在不要断开当前连接！请新开一个终端，用密钥登录测试：");
-    info(out, format!("ssh -i 你的私钥 {user}@{addr}"));
+    warn(
+        out,
+        pick(
+            "现在不要断开当前连接！请新开一个终端，用密钥登录测试：",
+            "Do not disconnect yet! Open a new terminal and test logging in with your key:",
+        ),
+    );
     info(
         out,
-        "如果无法登录，在当前连接中执行「关闭密码登录」→ 重新允许密码登录即可恢复",
+        pick(
+            format!("ssh -i 你的私钥 {user}@{addr}"),
+            format!("ssh -i YOUR_PRIVATE_KEY {user}@{addr}"),
+        ),
+    );
+    info(
+        out,
+        pick(
+            "如果无法登录，在当前连接中执行「关闭密码登录」→ 重新允许密码登录即可恢复",
+            "If you cannot log in, use this connection to run Disable password login → allow password login again",
+        ),
     );
 }
 
@@ -2254,8 +2311,9 @@ pub fn password_off_edits(
     };
     if !key_pending && (loose(&dir) || loose(&path)) {
         p.run(CommandSpec::new("chmod", ["go-w", dir.as_str(), path.as_str()]).root());
-        p.note(format!(
-            "{dir} 或 authorized_keys 允许其他用户写入，sshd 会拒绝密钥登录，已先去掉写权限"
+        p.note(crate::i18n::pick(
+            format!("{dir} 或 authorized_keys 允许其他用户写入，sshd 会拒绝密钥登录，已先去掉写权限"),
+            format!("{dir} or authorized_keys is writable by other users, so sshd would refuse key login; write access is removed first"),
         ));
     }
     let mut edits = vec![

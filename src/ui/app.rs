@@ -128,7 +128,7 @@ fn search_index() -> Vec<SearchHit> {
     for (page, p) in PAGES.iter().enumerate() {
         let Page::Cat(cat) = *p else { continue };
         for (tab, (kind, label)) in console_tabs(cat).iter().enumerate() {
-            let path = format!("{} › {label}", p.title());
+            let path = format!("{} › {}", p.title(), crate::i18n::tr(label));
             let hit = |title: &str, desc: &str, row: Option<usize>| SearchHit {
                 title: title.to_string(),
                 path: path.clone(),
@@ -147,11 +147,13 @@ fn search_index() -> Vec<SearchHit> {
                 _ => Vec::new(),
             };
             if kind.is_items() {
-                v.extend(items.iter().enumerate().map(|(row, i)| {
-                    let mut h = hit(i.name(), i.desc(), Some(row));
-                    h.desc = format!("{} {}", i.desc(), i.id);
-                    h
-                }));
+                // 说明末尾附上功能 id，可以按 id 搜索
+                v.extend(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(row, i)| hit(i.name(), &format!("{} {}", i.desc(), i.id), Some(row))),
+                );
                 continue;
             }
             // 专门的标签页：标签页本身可搜索，常用工具还列出每个工具
@@ -672,6 +674,12 @@ impl App {
 
     /// 右侧显示执行输出（而不是命令预览）。
     pub fn showing_output(&self) -> bool {
+        // 确认框打开时，下方终端显示即将执行的计划（而不是上一次的输出）
+        if let Some(Modal::Confirm { id, .. }) = &self.modal
+            && self.selected_item().is_some_and(|i| i.id == *id)
+        {
+            return false;
+        }
         match self.current_page() {
             Page::Jobs => true,
             Page::Cat(_) => self.selected_item().is_some_and(|i| self.job_for(i.id).is_some()),
@@ -827,6 +835,11 @@ impl App {
     }
 
     #[cfg(test)]
+    pub fn prepare_for_test(&mut self, item: &'static Item, input: &str) -> Option<String> {
+        self.prepare(item, input)
+    }
+
+    #[cfg(test)]
     pub fn public_rx_for_test(&mut self) {
         let (tx, rx) = mpsc::channel();
         std::mem::forget(tx);
@@ -938,7 +951,7 @@ impl App {
             .rev()
             .find_map(|l| l.strip_prefix(ops::report::REBOOT_MARK))
             .map(str::to_string);
-        if let Some(reason) = reboot.filter(|_| job.status == JobStatus::Succeeded && self.modal.is_none()) {
+        if let Some(reason) = reboot.filter(|_| job.status.all_steps_ran() && self.modal.is_none()) {
             self.modal = Some(Modal::Reboot { reason, ok: false });
         }
         let Some(job) = self.jobs.get(id) else { return };
@@ -1033,6 +1046,8 @@ impl App {
                     mode,
                     ok,
                 });
+                // 计划从第一行开始显示（之前的滚动位置可能属于上一次的输出）
+                self.page_state_mut().scroll = 0;
                 None
             }
             Err(e) => {
@@ -1730,6 +1745,16 @@ impl App {
                     error,
                     ok,
                 });
+            }
+            // PgUp / PgDn / Home / End 翻看下方将执行的命令与注意事项
+            Modal::Confirm { id, plan, mode, ok }
+                if matches!(
+                    key.code,
+                    KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
+                ) =>
+            {
+                Self::scroll_key(&mut self.page_state_mut().scroll, key, false);
+                self.modal = Some(Modal::Confirm { id, plan, mode, ok });
             }
             Modal::Confirm { id, plan, mode, ok } => match (button_key(key), mode) {
                 // 无法执行时只有「关闭」按钮
@@ -2741,6 +2766,16 @@ impl App {
     }
 
     fn wheel(&mut self, hit: Option<Hit>, dir: i32) {
+        // 确认框打开时滚轮翻看下方将执行的命令
+        if matches!(self.modal, Some(Modal::Confirm { .. })) {
+            let st = self.page_state_mut();
+            st.scroll = if dir > 0 {
+                st.scroll.saturating_add(3).min(usize::MAX / 2)
+            } else {
+                st.scroll.saturating_sub(3)
+            };
+            return;
+        }
         if self.modal.is_none() && matches!(hit, Some(Hit::Row(ListKind::Console, _) | Hit::List(ListKind::Console))) {
             let last = self.console_rows().saturating_sub(1) as i32;
             let st = self.page_state_mut();

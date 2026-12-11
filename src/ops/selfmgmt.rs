@@ -272,12 +272,16 @@ fn download_and_replace(tag: &str, asset: &str, tmp: &Path, target: &Path) -> an
 }
 
 /// `yuju install`：把当前程序安装为快捷命令。
-pub fn install_cmd() -> anyhow::Result<()> {
+pub fn install_cmd(dry_run: bool) -> anyhow::Result<()> {
     let exe = super::self_path()
         .ok_or_else(|| anyhow::anyhow!("找不到当前程序的路径"))?
         .canonicalize()?;
     if exe == Path::new(SHORTCUT) {
         println!("✔ 当前运行的就是 {SHORTCUT}，快捷命令已安装");
+        return Ok(());
+    }
+    if dry_run {
+        println!("[演练模式] 将把 {} 复制到 {SHORTCUT}，未实际执行", exe.display());
         return Ok(());
     }
     let tmp = format!("{SHORTCUT}.new.{}", std::process::id());
@@ -290,9 +294,13 @@ pub fn install_cmd() -> anyhow::Result<()> {
 }
 
 /// `yuju uninstall`：删除快捷命令，保留配置与执行记录。
-pub fn uninstall_cmd() -> anyhow::Result<()> {
+pub fn uninstall_cmd(dry_run: bool) -> anyhow::Result<()> {
     if !Path::new(SHORTCUT).exists() {
         println!("ℹ {SHORTCUT} 不存在，快捷命令未安装");
+        return Ok(());
+    }
+    if dry_run {
+        println!("[演练模式] 将删除 {SHORTCUT}（保留配置与执行记录），未实际执行");
         return Ok(());
     }
     std::fs::remove_file(SHORTCUT).map_err(|e| anyhow::anyhow!("删除 {SHORTCUT} 失败：{e}（请用 sudo 运行）"))?;

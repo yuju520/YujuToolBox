@@ -544,6 +544,37 @@ Domains=~.
     .into()
 }
 
+const DHCLIENT: &str = "/etc/dhcp/dhclient.conf";
+const DHCLIENT_MARK: &str = "# yuju: 不使用 DHCP 下发的 DNS";
+
+/// 去掉 yuju 追加到 dhclient.conf 的固定 DNS：标记行、紧随其后的 supersede 行，
+/// 以及追加时多出的空行。没有标记时原样返回。
+pub fn strip_dhclient_dns(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(i) = lines.iter().position(|l| l.trim() == DHCLIENT_MARK) else {
+        return text.to_string();
+    };
+    let mut end = i + 1;
+    if lines
+        .get(end)
+        .is_some_and(|l| l.trim_start().starts_with("supersede domain-name-servers"))
+    {
+        end += 1;
+    }
+    let start = if i > 0 && lines[i - 1].trim().is_empty() {
+        i - 1
+    } else {
+        i
+    };
+    let mut out = lines[..start].to_vec();
+    out.extend(&lines[end..]);
+    let mut s = out.join("\n");
+    if text.ends_with('\n') && !s.is_empty() {
+        s.push('\n');
+    }
+    s
+}
+
 fn resolved_in_use(ctx: &Ctx) -> bool {
     ctx.active("systemd-resolved") || ctx.exists("/run/systemd/resolve/stub-resolv.conf")
 }
@@ -588,10 +619,19 @@ fn dns(ctx: &Ctx, input: &str) -> Result<Plan, String> {
     }
     const RESOLV: &str = "/etc/resolv.conf";
     if input == "restore" {
-        if !ctx.exists(&super::backup_path(RESOLV)) {
+        // 同时去掉写入 dhclient.conf 的固定 DNS，否则 DHCP 续租时又会写回公共 DNS
+        let dh = ctx.read(DHCLIENT);
+        let dh_new = strip_dhclient_dns(&dh);
+        let has_backup = ctx.exists(&super::backup_path(RESOLV));
+        if !has_backup && dh_new == dh {
             return Err("没有找到 yuju 的备份 /etc/resolv.conf.yuju-bak".into());
         }
-        p.run(restore(RESOLV));
+        if has_backup {
+            p.run(restore(RESOLV));
+        }
+        if dh_new != dh {
+            p.run(CommandSpec::edit_file(DHCLIENT, &dh, dh_new));
+        }
         p.report(|out| {
             dns_report(out, true);
             Ok(())
@@ -606,11 +646,10 @@ fn dns(ctx: &Ctx, input: &str) -> Result<Plan, String> {
         RESOLV,
         "# yuju: 固定公共 DNS\nnameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 1.0.0.1\noptions timeout:2 attempts:2\n",
     ));
-    let dhclient = "/etc/dhcp/dhclient.conf";
-    if ctx.exists(dhclient) && !ctx.read(dhclient).contains("supersede domain-name-servers") {
+    if ctx.exists(DHCLIENT) && !ctx.read(DHCLIENT).contains("supersede domain-name-servers") {
         p.run(CommandSpec::append_file(
-            dhclient,
-            "\n# yuju: 不使用 DHCP 下发的 DNS\nsupersede domain-name-servers 1.1.1.1, 8.8.8.8, 1.0.0.1;\n",
+            DHCLIENT,
+            format!("\n{DHCLIENT_MARK}\nsupersede domain-name-servers 1.1.1.1, 8.8.8.8, 1.0.0.1;\n"),
         ));
     }
     p.note("系统未使用 systemd-resolved，直接写入 /etc/resolv.conf（不支持 DNS over TLS）");
@@ -943,6 +982,34 @@ mod tests {
         ctx.active_units.clear();
         ctx.active_units.insert("NetworkManager".into());
         assert!(dns(&ctx, "lock").unwrap_err().contains("nmcli"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dns_restore_also_cleans_dhclient() {
+        let dh = "send host-name = gethostname();\n";
+        let appended = format!("{dh}\n{DHCLIENT_MARK}\nsupersede domain-name-servers 1.1.1.1, 8.8.8.8, 1.0.0.1;\n");
+        assert_eq!(strip_dhclient_dns(&appended), dh);
+        assert_eq!(strip_dhclient_dns(dh), dh, "没有标记时原样返回");
+        let (dir, ctx) = fake_root(
+            "dns-restore",
+            &[
+                ("/etc/resolv.conf", "# yuju: 固定公共 DNS\nnameserver 1.1.1.1\n"),
+                ("/etc/resolv.conf.yuju-bak", "nameserver 10.0.0.2\n"),
+                (DHCLIENT, &appended),
+            ],
+        );
+        // 锁定时不重复追加
+        assert!(!text(&dns(&ctx, "lock").unwrap()).contains("追加到 /etc/dhcp/dhclient.conf"));
+        let p = dns(&ctx, "restore").unwrap();
+        let t = text(&p);
+        assert!(t.contains("cp -p /etc/resolv.conf.yuju-bak /etc/resolv.conf"), "{t}");
+        let w = p
+            .commands()
+            .find(|c| c.written_path() == Some(DHCLIENT))
+            .and_then(|c| c.stdin.clone())
+            .unwrap();
+        assert_eq!(w, dh);
         let _ = std::fs::remove_dir_all(dir);
     }
 

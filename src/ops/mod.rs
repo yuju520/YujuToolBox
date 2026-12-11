@@ -131,7 +131,8 @@ pub enum Risk {
 pub fn external_script(has_curl: bool, url: &str, runner: &str, args: &str) -> String {
     let q = crate::exec::shell_quote(url);
     let fetch = if has_curl {
-        format!("curl -fsSL --retry 2 --connect-timeout 15 -o \"$tmp\" {q}")
+        // 只走 HTTPS，跳转也不允许降级为明文 HTTP（脚本将以 root 运行）
+        format!("curl -fsSL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o \"$tmp\" {q}")
     } else {
         format!("wget -q -T 15 -O \"$tmp\" {q}")
     };
@@ -498,16 +499,6 @@ impl Plan {
         self
     }
 
-    /// 在计划中途执行的内部步骤。
-    pub fn native(
-        &mut self,
-        title: &str,
-        f: impl Fn(&dyn Fn(String)) -> anyhow::Result<()> + Send + Sync + 'static,
-    ) -> &mut Self {
-        self.steps.push(Step::Native(title.to_string(), crate::exec::native(f)));
-        self
-    }
-
     pub fn foreground(mut self) -> Self {
         self.foreground = true;
         self
@@ -624,15 +615,12 @@ pub struct Ctx {
     pub pm: Option<PackageManager>,
     pub os_id: String,
     pub os_like: Vec<String>,
-    pub os_version: String,
     pub systemd: bool,
     pub container: Option<String>,
     pub mem_total: u64,
     pub kernel: String,
     pub arch: String,
     pub user: User,
-    /// yuju 自身是否以 root 运行。
-    pub is_root: bool,
     pub public: Option<PublicInfo>,
     /// 当前 SSH 会话的客户端地址。
     pub ssh_client: Option<IpAddr>,
@@ -723,7 +711,7 @@ impl Ctx {
     pub fn detect(privilege: Privilege, public: Option<PublicInfo>) -> Self {
         let root = PathBuf::from("/");
         let os = read_or_empty("/etc/os-release");
-        let (os_id, os_like, os_version) = parse_os_release(&os);
+        let (os_id, os_like) = parse_os_release(&os);
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut search = std::env::split_paths(&path).collect::<Vec<_>>();
         for extra in ["/usr/sbin", "/sbin", "/usr/local/sbin", "/usr/local/bin"] {
@@ -752,14 +740,12 @@ impl Ctx {
             pm: PackageManager::detect_with(|b| cmds.contains(b)),
             os_id,
             os_like,
-            os_version,
             systemd,
             container: crate::system::Collector::new().detect_container(),
             mem_total: snapshot_mem,
             kernel: read_or_empty("/proc/sys/kernel/osrelease").trim().to_string(),
             arch: std::env::consts::ARCH.to_string(),
             user: target_user(is_root),
-            is_root,
             public,
             ssh_client: ssh_conn.map(|c| c.0),
             ssh_client_port: ssh_conn.and_then(|c| c.1),
@@ -782,7 +768,6 @@ impl Ctx {
             pm: Some(PackageManager::Apt),
             os_id: "debian".into(),
             os_like: vec![],
-            os_version: "13".into(),
             systemd: true,
             container: None,
             mem_total: 2 << 30,
@@ -794,7 +779,6 @@ impl Ctx {
                 uid: 0,
                 gid: 0,
             },
-            is_root: true,
             public: None,
             ssh_client: None,
             ssh_client_port: None,
@@ -964,7 +948,7 @@ impl Ctx {
     }
 }
 
-fn parse_os_release(text: &str) -> (String, Vec<String>, String) {
+fn parse_os_release(text: &str) -> (String, Vec<String>) {
     let get = |k: &str| {
         text.lines()
             .find_map(|l| l.strip_prefix(&format!("{k}=")))
@@ -972,7 +956,7 @@ fn parse_os_release(text: &str) -> (String, Vec<String>, String) {
             .unwrap_or_default()
     };
     let like = get("ID_LIKE").split_whitespace().map(String::from).collect();
-    (get("ID"), like, get("VERSION_ID"))
+    (get("ID"), like)
 }
 
 fn probe_active_units() -> HashSet<String> {
@@ -1271,8 +1255,8 @@ mod tests {
             Some((27, 3))
         );
         assert_eq!(
-            parse_os_release("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\n").2,
-            "24.04"
+            parse_os_release("ID=ubuntu\nID_LIKE=\"debian\"\nVERSION_ID=\"24.04\"\n"),
+            ("ubuntu".to_string(), vec!["debian".to_string()])
         );
         let mut ctx = Ctx::fake("/nonexistent");
         assert_eq!(ctx.family(), Family::Debian);

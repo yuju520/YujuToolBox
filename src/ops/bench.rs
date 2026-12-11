@@ -23,14 +23,14 @@ const REMOTE: &[(&str, &str, &str, &str, &str)] = &[
         "bench.ipquality",
         "IP 质量检测",
         "检测 IP 类型、风险评分、流媒体与 AI 服务解锁情况、邮局端口等。约需 2–5 分钟。",
-        "curl -sL IP.Check.Place",
+        "curl -sL https://IP.Check.Place",
         "2–5 分钟",
     ),
     (
         "bench.netquality",
         "网络质量测试",
         "BGP 信息、三网回程路由与延迟、国内外测速等网络质量检测。耗时较长，约 5–15 分钟。",
-        "curl -sL Net.Check.Place",
+        "curl -sL https://Net.Check.Place",
         "5–15 分钟",
     ),
     (
@@ -249,7 +249,15 @@ pub fn plan_estimate(plan: &Plan) -> Option<String> {
 // ─── 带宽 ───────────────────────────────────────────────────────
 
 const SPEEDTEST_VERSION: &str = "1.2.0";
-const SPEEDTEST_DIR: &str = "/tmp/yuju-speedtest";
+
+/// 脚本开头：独占创建私有临时目录 `$d`（mktemp -d，权限 700，同名路径已存在时失败），
+/// 正常结束、失败或被取消（SIGTERM）时都删除。脚本中不用单引号，预览更易读。
+const PRIVATE_TMP: &str = "d=$(mktemp -d /tmp/yuju-speedtest.XXXXXX) || exit 1
+trap \"rm -rf $d\" EXIT
+trap \"exit 129\" HUP
+trap \"exit 130\" INT
+trap \"exit 143\" TERM
+";
 
 pub fn speedtest_arch(arch: &str) -> Option<&'static str> {
     Some(match arch {
@@ -286,40 +294,48 @@ fn speedtest(ctx: &Ctx, _: &str) -> Result<Plan, String> {
     }
     let arch = speedtest_arch(&ctx.arch).ok_or_else(|| format!("Speedtest 官方命令行不支持 {} 架构", ctx.arch))?;
     let url = format!("https://install.speedtest.net/app/cli/ookla-speedtest-{SPEEDTEST_VERSION}-linux-{arch}.tgz");
-    let tgz = format!("{SPEEDTEST_DIR}/speedtest.tgz");
-    let bin = format!("{SPEEDTEST_DIR}/speedtest");
     if !ctx.has("tar") {
         return Err("需要 tar".into());
     }
-    p.run(CommandSpec::new("mkdir", ["-p", SPEEDTEST_DIR]));
-    if ctx.has("curl") {
-        p.run(CommandSpec::new("curl", ["-fL", "--retry", "2", "-o", &tgz, &url]));
+    let fetch = if ctx.has("curl") {
+        format!("curl -fL --proto =https --proto-redir =https --retry 2 -o \"$d/speedtest.tgz\" {url}")
     } else if ctx.has("wget") {
-        p.run(CommandSpec::new("wget", ["-O", &tgz, &url]));
+        format!("wget -O \"$d/speedtest.tgz\" {url}")
     } else {
         return Err("需要 curl 或 wget 下载 Speedtest".into());
-    }
-    p.run(CommandSpec::new(
-        "tar",
-        ["-xzf", &tgz, "-C", SPEEDTEST_DIR, "speedtest"],
-    ));
-    run(&mut p, ookla_with_retry(&bin));
-    p.note("使用外部程序：Ookla Speedtest 官方命令行（install.speedtest.net），临时下载到 /tmp/yuju-speedtest，不安装到系统。下载失败或程序出错时只影响这一项，不影响工具箱的其他功能");
+    };
+    // 下载、解包与运行都在同一个私有临时目录中完成，结束后删除
+    let prelude = format!(
+        "{PRIVATE_TMP}echo \"↓ 下载 Ookla Speedtest 官方命令行：{url}\"
+{fetch} || exit 1
+tar -xzf \"$d/speedtest.tgz\" -C \"$d\" speedtest || exit 1
+bin=\"$d/speedtest\"
+"
+    );
+    run(
+        &mut p,
+        ookla_script(&prelude).label("下载 Speedtest 到私有临时目录并测速（节点断开时自动换节点重试，结束后删除）"),
+    );
+    p.note("使用外部程序：Ookla Speedtest 官方命令行（install.speedtest.net），每次下载到新建的私有临时目录，测完删除，不安装到系统。下载失败或程序出错时只影响这一项，不影响工具箱的其他功能");
     if ctx.public.as_ref().and_then(|p| p.country.as_deref()) == Some("CN") {
         p.note("出口 IP 位于中国大陆，Speedtest 自动选择的节点可能不稳定");
     }
     Ok(p)
 }
 
+/// 运行系统中已安装的 Ookla 官方命令行（`bin` 为固定的命令名或路径）。
+fn ookla_with_retry(bin: &str) -> CommandSpec {
+    // 路径来自固定位置，脚本中不用单引号，预览更易读
+    debug_assert!(!bin.contains(|c: char| c.is_whitespace() || "'\"$`\\".contains(c)));
+    ookla_script(&format!("bin={bin}\n{PRIVATE_TMP}"))
+}
+
 /// 运行 Ookla 官方命令行；测速节点中途断开（如 `Cannot read from socket`）时，
 /// 换离得近的另外两个节点重试。输出照常逐行显示（tee），退出码取最后一次测速。
-fn ookla_with_retry(bin: &str) -> CommandSpec {
-    // 路径来自固定位置（speedtest 或 /tmp/yuju-speedtest/speedtest），脚本中不用单引号，预览更易读
-    debug_assert!(!bin.contains(|c: char| c.is_whitespace() || "'\"$`\\".contains(c)));
+/// `prelude` 负责创建私有临时目录 `$d` 并设置程序路径 `$bin`。
+fn ookla_script(prelude: &str) -> CommandSpec {
     let script = format!(
-        r#"bin={bin}
-log=$(mktemp) rcf=$(mktemp)
-trap "rm -f $log $rcf" EXIT
+        r#"{prelude}log="$d/log" rcf="$d/rc"
 run() {{
   {{ "$bin" --accept-license --accept-gdpr --format=jsonl --progress=yes "$@"; echo $? > "$rcf"; }} | tee "$log"
   return "$(cat "$rcf")"
@@ -905,6 +921,35 @@ pub fn dd_summary(speeds: &[f64]) -> Vec<String> {
     out
 }
 
+/// 在 [`io_dir`] 下独占创建的私有目录（权限 700，名称随机，同名路径已存在时换一个名字），
+/// 离开作用域时连同其中的测试文件一起删除。共享的 /var/tmp 中，固定或可预测的文件名
+/// 可能被其他用户预先放置同名文件或符号链接。
+struct PrivateDir(std::path::PathBuf);
+
+impl PrivateDir {
+    fn new(prefix: &str) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        for _ in 0..8 {
+            let name = format!("{}/{prefix}.{:012x}", io_dir(), super::random_u64() & 0xffff_ffff_ffff);
+            match std::fs::DirBuilder::new().mode(0o700).create(&name) {
+                Ok(()) => return Ok(Self(name.into())),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "无法创建测试目录",
+        ))
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub fn dd_check(out: &dyn Fn(String)) -> anyhow::Result<()> {
     let dir = io_dir();
     let free = nix::sys::statvfs::statvfs(dir)
@@ -913,7 +958,8 @@ pub fn dd_check(out: &dyn Fn(String)) -> anyhow::Result<()> {
     if free < 2 << 30 {
         anyhow::bail!("{dir} 可用空间不足 2G，无法测试");
     }
-    let file = format!("{dir}/yuju-io-test.{}", std::process::id());
+    let tmp = PrivateDir::new("yuju-io").map_err(|e| anyhow::anyhow!("无法在 {dir} 中创建测试目录：{e}"))?;
+    let file = tmp.0.join("yuju-io-test").display().to_string();
     let mut speeds = Vec::new();
     out(format!("测试文件：{file}（每次写入 1G 后删除）"));
     for i in 1..=3 {
@@ -952,27 +998,20 @@ fn disk(ctx: &Ctx, input: &str) -> Result<Plan, String> {
             p.risk = Risk::Change;
             p.runs(ctx.require_pm()?.install(&["fio"]));
         }
-        let file = format!("{}/yuju-fio.test", io_dir());
+        // 每项测试在独占创建的私有临时目录中写文件（mktemp -d），结束、失败或取消后删除
+        let dir = io_dir();
         let base = |name: &str, rw: &str, bs: &str, depth: &str| {
-            CommandSpec::new(
-                "fio",
-                [
-                    format!("--name={name}"),
-                    format!("--filename={file}"),
-                    "--size=1G".into(),
-                    "--direct=1".into(),
-                    "--ioengine=libaio".into(),
-                    format!("--rw={rw}"),
-                    "--rwmixread=50".into(),
-                    format!("--bs={bs}"),
-                    format!("--iodepth={depth}"),
-                    "--runtime=20".into(),
-                    "--time_based".into(),
-                    "--group_reporting".into(),
-                    "--output-format=json".into(),
-                ],
-            )
-            .format(OutputFormat::Fio)
+            let script = format!(
+                "d=$(mktemp -d {dir}/yuju-fio.XXXXXX) || exit 1
+trap \"rm -rf $d\" EXIT
+trap \"exit 129\" HUP
+trap \"exit 130\" INT
+trap \"exit 143\" TERM
+fio --name={name} --filename=$d/fio.test --size=1G --direct=1 --ioengine=libaio --rw={rw} --rwmixread=50 --bs={bs} --iodepth={depth} --runtime=20 --time_based --group_reporting --output-format=json"
+            );
+            CommandSpec::shell(&script)
+                .label(format!("fio {name}（测试文件写在 {dir} 下的私有临时目录，结束后删除）"))
+                .format(OutputFormat::Fio)
         };
         p.say(format!(
             "{ESTIMATE_MARK}约 1 分钟（硬盘 I/O 测试）：4K 随机读写与 1M 顺序读写各 20 秒"
@@ -981,14 +1020,18 @@ fn disk(ctx: &Ctx, input: &str) -> Result<Plan, String> {
         p.run(base("rand4k", "randrw", "4k", "64"));
         p.say("▸ 1M 顺序读写（大文件、备份负载），约 20 秒…");
         p.run(base("seq1m", "rw", "1M", "16"));
-        p.run(CommandSpec::new("rm", ["-f", &file]));
-        p.note(format!("测试文件写在 {}（约 1G），完成后删除；每项约 20 秒", io_dir()));
+        p.note(format!(
+            "测试文件写在 {dir} 下新建的私有临时目录中（约 1G），完成后删除；每项约 20 秒"
+        ));
         return Ok(p);
     }
     let mut p = Plan::new(Risk::Safe);
     p.steps
         .push(Step::Native("dd 顺序写入测试".into(), crate::exec::native(dd_check)));
-    p.note(format!("测试文件写在 {}（约 1G），每次测试后删除", io_dir()));
+    p.note(format!(
+        "测试文件写在 {} 下新建的私有临时目录中（约 1G），每次测试后删除",
+        io_dir()
+    ));
     Ok(p)
 }
 
@@ -1013,7 +1056,9 @@ mod tests {
         let mut ctx = Ctx::fake("/nonexistent");
         let t = text(&remote_plan(&ctx, "bench.ipquality").unwrap());
         assert!(
-            t.contains("curl -fsSL --retry 2 --connect-timeout 15 -o \"$tmp\" IP.Check.Place"),
+            t.contains(
+                "curl -fsSL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o \"$tmp\" https://IP.Check.Place"
+            ),
             "{t}"
         );
         assert!(t.contains("bash \"$tmp\" -y"), "{t}");
@@ -1047,7 +1092,12 @@ mod tests {
         let ctx = Ctx::fake("/nonexistent");
         let t = text(&speedtest(&ctx, "").unwrap());
         assert!(t.contains("ookla-speedtest-1.2.0-linux-x86_64.tgz"));
-        assert!(t.contains("bin=/tmp/yuju-speedtest/speedtest\n"), "{t}");
+        // 下载、解包与运行都在独占创建的私有临时目录中，结束后删除
+        assert!(t.contains("d=$(mktemp -d /tmp/yuju-speedtest.XXXXXX) || exit 1"), "{t}");
+        assert!(t.contains("trap \"rm -rf $d\" EXIT"), "{t}");
+        assert!(t.contains("bin=\"$d/speedtest\"\n"), "{t}");
+        assert!(t.contains("--proto =https --proto-redir =https"), "{t}");
+        assert!(!t.contains("mkdir -p"), "{t}");
         assert!(!t.contains(r"'\''"), "{t}");
         assert!(
             t.contains(r#""$bin" --accept-license --accept-gdpr --format=jsonl"#),
@@ -1229,11 +1279,33 @@ esac
     }
 
     #[test]
+    fn dd_uses_private_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = PrivateDir::new("yuju-io-unittest").unwrap();
+        let path = d.0.clone();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(path.starts_with(io_dir()), "{}", path.display());
+        std::fs::write(path.join("yuju-io-test"), "x").unwrap();
+        drop(d);
+        assert!(!path.exists(), "离开作用域后删除测试目录");
+    }
+
+    #[test]
     fn fio_installs_when_missing() {
         let ctx = Ctx::fake("/nonexistent");
         let t = text(&disk(&ctx, "fio").unwrap());
         assert!(t.contains("apt-get install -y fio"));
         assert!(t.contains("--rw=randrw") && t.contains("--bs=1M") && t.contains("--output-format=json"));
+        // 测试文件写在独占创建的私有临时目录中，不使用共享目录中的固定文件名
+        assert!(
+            t.contains("mktemp -d /var/tmp/yuju-fio.XXXXXX") || t.contains("mktemp -d /tmp/yuju-fio.XXXXXX"),
+            "{t}"
+        );
+        assert!(
+            t.contains("--filename=$d/fio.test") && !t.contains("yuju-fio.test"),
+            "{t}"
+        );
         let p = disk(&ctx, "fio").unwrap();
         assert!(p.commands().any(|c| c.format == OutputFormat::Fio));
         assert!(matches!(disk(&ctx, "dd").unwrap().steps[0], Step::Native(..)));

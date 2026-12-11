@@ -1373,4 +1373,57 @@ pub const EN: &[(&str, &str)] = &[
     ("自定义", "Custom"),
     ("系统默认", "System default"),
     ("恢复系统默认", "Restore system default"),
+    (
+        "不要关闭当前连接！先在新终端用 ssh -p 新端口 测试登录成功后再断开",
+        "Do not close this connection! First log in with ssh -p NEW_PORT from a new terminal, then disconnect",
+    ),
+    (
+        "如果使用云服务器，还需要在控制台的安全组中放行该端口",
+        "On a cloud server, also allow this port in the console's security group",
+    ),
+    (
+        "旧端口的防火墙规则不会删除，确认新端口可用后可自行移除",
+        "Firewall rules for the old port are kept; remove them yourself once the new port works",
+    ),
+    (
+        "不要关闭当前连接！先在新终端确认密钥可以登录，再断开",
+        "Do not close this connection! First confirm key login works from a new terminal, then disconnect",
+    ),
+    (
+        "Docker 发布的端口不经过 ufw 的入站规则，容器端口仍然可以从外部访问",
+        "Ports published by Docker bypass ufw's inbound rules; container ports stay reachable from outside",
+    ),
+    (
+        "Docker 发布的端口（-p）经转发链进入容器，不经过这里的入站规则，容器端口仍然可以从外部访问",
+        "Ports published by Docker (-p) reach containers through the forward chain, not these inbound rules; container ports stay reachable from outside",
+    ),
+    (
+        "云服务器的安全组是另一层防火墙，需要在控制台中另外放行",
+        "A cloud server's security group is a separate firewall; allow ports there in the console too",
+    ),
+    (
+        "没有 systemd：规则重启后不会自动加载，请把 sh /etc/yuju/firewall.sh 加入开机脚本",
+        "No systemd: the rules are not loaded after a reboot; add sh /etc/yuju/firewall.sh to a startup script",
+    ),
+    (
+        "停用后所有端口都可以从外部访问；放行列表会保留，重新启用时沿用",
+        "Once disabled, every port is reachable from outside; the allow list is kept for when you enable it again",
+    ),
+    (
+        "本次会改变 SSH 登录方式，执行后请按以下提示操作，否则可能无法再登录服务器：",
+        "This changes how you log in over SSH. Afterwards follow these steps, or you may be locked out of the server:",
+    ),
+    (
+        "私钥只在终端显示一次，请立即保存",
+        "The private key is shown only once in the terminal; save it right away",
+    ),
+    (
+        "将关闭密码登录，之后只能用密钥登录",
+        "Password login will be disabled; only key login will work afterwards",
+    ),
+    (
+        "PgUp / PgDn 或滚轮翻看下方将执行的命令与注意事项",
+        "PgUp / PgDn or the mouse wheel scroll through the commands and notes below",
+    ),
+    ("执行结果", "Result"),
 ];

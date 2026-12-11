@@ -124,19 +124,23 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             ops::aicheck::check_cmd(&mode)?;
             Ok(ExitCode::SUCCESS)
         }
+        // 这几个子命令不经过执行计划：演练模式下只说明将要做什么
         Cmd::Update { check } => {
-            ops::selfmgmt::update_cmd(check)?;
+            ops::selfmgmt::update_cmd(check || cli.dry_run)?;
+            if cli.dry_run && !check {
+                println!("[演练模式] 只检测了版本；正常执行时有新版本会下载、校验并替换当前程序");
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Install => {
-            ops::selfmgmt::install_cmd()?;
+            ops::selfmgmt::install_cmd(cli.dry_run)?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Uninstall => {
-            ops::selfmgmt::uninstall_cmd()?;
+            ops::selfmgmt::uninstall_cmd(cli.dry_run)?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Config { init } => config_cmd(cli.config, &config, init),
+        Cmd::Config { init } => config_cmd(cli.config, &config, init, cli.dry_run),
     }
 }
 
@@ -252,10 +256,16 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
     std::thread::sleep(Duration::from_millis(500));
     let s = c.collect();
     let h = hints::analyze(&s);
+    // 便于监控脚本使用：存在严重问题时返回 2（文本与 JSON 输出相同）
+    let code = if h.iter().any(|x| x.level == hints::Level::Crit) {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    };
     if json {
         let v = serde_json::json!({ "snapshot": s, "hints": h });
         println!("{}", serde_json::to_string_pretty(&v)?);
-        return Ok(ExitCode::SUCCESS);
+        return Ok(code);
     }
     println!("主机   {}  ({})", s.hostname, s.os);
     println!("内核   {} {}", s.kernel, s.arch);
@@ -290,7 +300,6 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
     println!("TCP    拥塞控制 {}   队列 {}", s.tcp_congestion, s.qdisc);
     println!("区域   时区 {} ({})   语言 {}", s.timezone, s.utc_offset, s.locale);
     println!();
-    let mut worst = hints::Level::Ok;
     for x in &h {
         let icon = match x.level {
             hints::Level::Ok => "✔",
@@ -302,17 +311,11 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
         if let Some(a) = &x.advice {
             println!("  → {a}");
         }
-        worst = worst.max(x.level);
     }
-    // 便于监控脚本使用：存在严重问题时返回 2
-    Ok(if worst == hints::Level::Crit {
-        ExitCode::from(2)
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(code)
 }
 
-fn config_cmd(explicit: Option<PathBuf>, config: &Config, init: bool) -> anyhow::Result<ExitCode> {
+fn config_cmd(explicit: Option<PathBuf>, config: &Config, init: bool, dry_run: bool) -> anyhow::Result<ExitCode> {
     let path = explicit.or_else(Config::default_path);
     match &path {
         Some(p) => println!(
@@ -330,6 +333,8 @@ fn config_cmd(explicit: Option<PathBuf>, config: &Config, init: bool) -> anyhow:
         let p = path.ok_or_else(|| anyhow::anyhow!("无法确定配置文件路径"))?;
         if p.exists() {
             println!("# 已存在，未覆盖");
+        } else if dry_run {
+            println!("# [演练模式] 将写入默认配置，未实际执行");
         } else {
             if let Some(dir) = p.parent() {
                 std::fs::create_dir_all(dir)?;

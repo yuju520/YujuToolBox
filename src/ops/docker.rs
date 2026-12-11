@@ -1002,10 +1002,16 @@ pub fn container_table(list: &[Container], stats: &[(String, String, String)]) -
 
 // ─── daemon.json ───────────────────────────────────────────────
 
-/// 读取 daemon.json；文件不存在或为空时返回空对象，格式错误时报错。
+/// 读取 daemon.json；文件不存在或为空时返回空对象，无权读取或格式错误时报错。
 pub fn load(ctx: &Ctx) -> Result<Map<String, Value>, String> {
     let Some(text) = ctx.read_priv(DAEMON) else {
-        return Ok(Map::new());
+        // 区分「不存在」与「无权读取」：读不到时当成空文件，写回时会丢掉其中的其他设置
+        return match ctx.path(DAEMON).try_exists() {
+            Ok(false) => Ok(Map::new()),
+            _ => Err(format!(
+                "无法读取 {DAEMON}，为避免覆盖其中的其他设置已停止：请以 root 运行 yuju"
+            )),
+        };
     };
     if text.trim().is_empty() {
         return Ok(Map::new());
@@ -1875,6 +1881,25 @@ mod tests {
         assert!(!written(&mirror(&ctx, "").unwrap()).contains("registry-mirrors"));
         assert!(mirror(&ctx, "ftp://x").is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreadable_daemon_json_is_not_treated_as_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, ctx) = docker_ctx("noread", Some(r#"{"log-driver": "local"}"#));
+        let path = ctx.path(DAEMON);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // root 可以读取任何文件，此时无从验证
+        if !nix::unistd::geteuid().is_root() {
+            assert!(load(&ctx).unwrap_err().contains("无法读取"));
+            assert!(mirror(&ctx, "https://a.example.com").is_err());
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // 文件不存在时仍按空配置处理
+        let (dir2, ctx2) = docker_ctx("nofile", None);
+        assert!(load(&ctx2).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
     }
 
     #[test]

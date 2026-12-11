@@ -13,13 +13,6 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Mode::Dark => "深色",
-            Mode::Light => "浅色",
-        }
-    }
-
     pub fn toggle(self) -> Self {
         match self {
             Mode::Dark => Mode::Light,
@@ -137,10 +130,6 @@ impl Theme {
     /// 数值对应的颜色（0–100，越高越红）。
     pub fn level(&self, pct: f64) -> Color {
         pick(&self.ramp, pct)
-    }
-
-    pub fn ramp(&self) -> &[Color] {
-        &self.ramp
     }
 }
 

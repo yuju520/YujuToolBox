@@ -20,7 +20,14 @@ pub fn warn(out: Out, s: impl AsRef<str>) {
     out(format!("! {}", s.as_ref()));
 }
 
+/// 修改没有生效：输出 ✘ 行，任务结束后标记为失败（见 [`crate::exec::report_failed`]）。
 pub fn fail(out: Out, s: impl AsRef<str>) {
+    crate::exec::report_failed(s.as_ref());
+    out(format!("✘ {}", s.as_ref()));
+}
+
+/// 检查发现的严重问题（如体检结论）：与 [`fail`] 同样显示，但不代表这次执行失败。
+pub fn crit(out: Out, s: impl AsRef<str>) {
     out(format!("✘ {}", s.as_ref()));
 }
 
@@ -121,6 +128,9 @@ pub fn format_z(z: &str) -> Option<String> {
 }
 
 /// 把时间格式化为本地时间 `2026-12-03 23:10:05`。
+// libc 在 musl 目标上把 time_t 标记为弃用（32 位平台将改为 64 位）；
+// 发布的 x86_64 / aarch64 上它本来就是 64 位，不受影响
+#[allow(deprecated)]
 pub fn format_local(t: std::time::SystemTime) -> String {
     use nix::libc;
     let secs = t

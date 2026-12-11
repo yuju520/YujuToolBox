@@ -8,27 +8,50 @@ const CLIP_MAX: usize = 60_000;
 
 /// 一条执行记录的完整文本：环境信息、任务结果与全部输出。
 pub fn job_text(job: &Job, snap: Option<&Snapshot>) -> String {
+    use crate::i18n::pick;
     let mut s = String::new();
-    s.push_str(&format!("YujuToolBox {} 执行记录\n", env!("YUJU_VERSION")));
+    let version = env!("YUJU_VERSION");
+    s.push_str(&pick(
+        format!("YujuToolBox {version} 执行记录\n"),
+        format!("YujuToolBox {version} job log\n"),
+    ));
     if let Some(sn) = snap {
-        s.push_str(&format!("系统：{} · 内核 {} · {}\n", sn.os, sn.kernel, sn.arch));
+        s.push_str(&pick(
+            format!("系统：{} · 内核 {} · {}\n", sn.os, sn.kernel, sn.arch),
+            format!("System: {} · kernel {} · {}\n", sn.os, sn.kernel, sn.arch),
+        ));
         if let Some(c) = &sn.container {
-            s.push_str(&format!("环境：{c} 容器\n"));
+            s.push_str(&pick(
+                format!("环境：{c} 容器\n"),
+                format!("Environment: {c} container\n"),
+            ));
         }
     }
-    s.push_str(&format!("任务：#{} {}\n", job.id, job.title));
-    s.push_str(&format!(
-        "开始：{}，用时 {:.1}s\n",
+    s.push_str(&pick(
+        format!("任务：#{} {}\n", job.id, job.title),
+        format!("Job: #{} {}\n", job.id, crate::i18n::tr_str(&job.title)),
+    ));
+    let (start, secs) = (
         crate::ops::report::format_local(job.started_at),
-        job.elapsed().as_secs_f64()
+        job.elapsed().as_secs_f64(),
+    );
+    s.push_str(&pick(
+        format!("开始：{start}，用时 {secs:.1}s\n"),
+        format!("Started: {start}, took {secs:.1}s\n"),
     ));
     let status = match &job.status {
-        JobStatus::Succeeded => "成功".to_string(),
-        JobStatus::Failed(e) => format!("失败（{e}）"),
-        JobStatus::Cancelled => "已取消".into(),
-        JobStatus::Running => "运行中（导出时尚未结束）".into(),
+        JobStatus::Succeeded => pick("成功", "succeeded").to_string(),
+        JobStatus::Failed(e) => pick(format!("失败（{e}）"), format!("failed ({e})")),
+        JobStatus::Cancelled => pick("已取消", "cancelled").into(),
+        JobStatus::Running => pick("运行中（导出时尚未结束）", "running (not finished when exported)").into(),
     };
-    s.push_str(&format!("结果：{status}\n"));
+    s.push_str(&pick(format!("结果：{status}\n"), format!("Result: {status}\n")));
+    if job.dropped > 0 {
+        s.push_str(&pick(
+            format!("（输出较长，最早的 {} 行未保留）\n", job.dropped),
+            format!("(long output: the earliest {} lines were not kept)\n", job.dropped),
+        ));
+    }
     s.push_str(&"─".repeat(40));
     s.push('\n');
     for l in &job.lines {

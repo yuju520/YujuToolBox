@@ -186,8 +186,11 @@ impl Config {
     }
 }
 
-/// 生成“备份 → 写入 → sshd -t 校验（失败还原）→ 重新加载”的步骤。
-pub fn change(ctx: &Ctx, plan: &mut Plan, edits: &[Edit], restart: bool) -> Result<(), String> {
+/// 生成“备份 → 写入 → sshd -t 校验（失败还原）→ 重新加载（失败还原并再次重启）”的步骤。
+///
+/// 返回撤销这次修改的步骤（还原改过的文件并重启 sshd），调用方可以挂在后续的检查上，
+/// 例如 [`verify_listening`]；配置没有变化或不重启时为空。
+pub fn change(ctx: &Ctx, plan: &mut Plan, edits: &[Edit], restart: bool) -> Result<Vec<CommandSpec>, String> {
     if !ctx.has("sshd") {
         return Err("未找到 sshd（未安装 OpenSSH 服务端？）".into());
     }
@@ -209,20 +212,46 @@ pub fn change(ctx: &Ctx, plan: &mut Plan, edits: &[Edit], restart: bool) -> Resu
         plan.run(backup(path));
         plan.run(CommandSpec::edit_file(path, old, content.clone()));
     }
-    if !changed.is_empty() {
-        let restore_all: Vec<CommandSpec> = changed.iter().map(|(p, _)| restore(p)).collect();
-        plan.run(
-            CommandSpec::new("sshd", ["-t"])
-                .root()
-                .label("校验 sshd 配置（失败自动还原）")
-                .rollback(restore_all),
-        );
+    // 配置没有变化时无需校验与重启
+    if changed.is_empty() {
+        return Ok(Vec::new());
     }
-    // 配置没有变化时无需重启
-    if restart && !changed.is_empty() {
-        plan.runs(restart_steps(ctx));
+    let restore_all: Vec<CommandSpec> = changed.iter().map(|(p, _)| restore(p)).collect();
+    plan.run(
+        CommandSpec::new("sshd", ["-t"])
+            .root()
+            .label("校验 sshd 配置（失败自动还原）")
+            .rollback(restore_all.clone()),
+    );
+    if !restart {
+        return Ok(Vec::new());
     }
-    Ok(())
+    // 服务或 socket 重启失败时还原配置并再次重启，尽量恢复原来的监听与认证方式
+    let mut undo = restore_all;
+    undo.extend(restart_steps(ctx));
+    for step in restart_steps(ctx) {
+        plan.run(step.rollback(undo.clone()));
+    }
+    Ok(undo)
+}
+
+/// 确认 sshd（或 ssh.socket）已在 `port` 上监听：10 秒内没有监听时执行 `undo`
+/// （还原配置并重启），避免新端口没有生效、旧端口又已关闭，断开后无法再登录。
+/// 读取 /proc/net/tcp 与 tcp6 中状态为 LISTEN（0A）的本地端口。
+pub fn verify_listening(port: u16, undo: Vec<CommandSpec>) -> CommandSpec {
+    let script = format!(
+        "i=0
+while [ $i -lt 10 ]; do
+  grep -qs \":{port:04X} [0-9A-F]*:[0-9A-F]* 0A \" /proc/net/tcp /proc/net/tcp6 && exit 0
+  i=$((i + 1))
+  sleep 1
+done
+echo \"sshd 没有在端口 {port} 上监听，将还原原来的 SSH 配置\"
+exit 1"
+    );
+    CommandSpec::shell(&script)
+        .label(format!("确认 sshd 已在新端口 {port} 监听（10 秒内没有监听则还原配置）"))
+        .rollback(undo)
 }
 
 /// 使配置生效。Ubuntu 22.10+ 默认由 ssh.socket 监听端口，需要重新生成 socket 配置。
@@ -287,6 +316,78 @@ mod tests {
         assert_eq!(keyword("# This is the sshd server config"), Some(("this".into(), true)));
         assert_eq!(keyword("#Port=22"), Some(("port".into(), true)));
         assert_eq!(keyword("   "), None);
+    }
+
+    #[test]
+    fn restart_failure_and_missing_listener_roll_back() {
+        use crate::ops::testutil::{fake_root, text};
+        let (dir, mut ctx) = fake_root("sshd-undo", &[(MAIN, DEBIAN)]);
+        ctx.cmds.insert("sshd".into());
+        let mut p = Plan::new(crate::ops::Risk::Change);
+        let undo = change(&ctx, &mut p, &[Edit::Set("Port", "40000")], true).unwrap();
+        // 撤销 = 还原配置 + 重启
+        assert!(
+            undo.iter()
+                .any(|c| c.args.contains(&"/etc/ssh/sshd_config.yuju-bak".to_string()))
+        );
+        assert!(undo.iter().any(|c| c.program == "systemctl" && c.args[0] == "restart"));
+        // 重启步骤失败时执行撤销
+        let restart = p.commands().last().unwrap();
+        assert_eq!(restart.program, "systemctl");
+        assert_eq!(restart.rollback, undo);
+        let check = verify_listening(40000, undo.clone());
+        assert_eq!(check.rollback, undo);
+        // 40000 = 0x9C40，只匹配状态为 LISTEN（0A）的本地端口
+        assert!(
+            check.args[1].contains("\":9C40 [0-9A-F]*:[0-9A-F]* 0A \""),
+            "{}",
+            check.args[1]
+        );
+        let t = text(&p);
+        assert!(
+            t.contains("↳ 失败时: cp -p /etc/ssh/sshd_config.yuju-bak /etc/ssh/sshd_config"),
+            "{t}"
+        );
+        // 已是目标状态：不修改，也就没有撤销步骤
+        let mut p = Plan::new(crate::ops::Risk::Change);
+        let none = change(&ctx, &mut p, &[Edit::Comment("NoSuchOption")], true).unwrap();
+        assert!(none.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn listening_check_matches_proc_net_tcp() {
+        // 用真实的 /proc/net/tcp 格式验证匹配规则：只认本地端口且状态为 LISTEN
+        let script = verify_listening(22, Vec::new()).args[1].clone();
+        let pattern = script.split('"').nth(1).unwrap().to_string();
+        let dir = std::env::temp_dir().join(format!("yuju-listen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tcp = dir.join("tcp");
+        let probe = |content: &str| {
+            std::fs::write(&tcp, content).unwrap();
+            std::process::Command::new("grep")
+                .args(["-qs", &pattern, tcp.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        };
+        let head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        assert!(probe(&format!(
+            "{head}   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0 100 0 0 10 0\n"
+        )));
+        // 已建立的连接（01）不算监听
+        assert!(!probe(&format!(
+            "{head}   1: 0100007F:0016 0100007F:D1F2 01 00000000:00000000 00:00000000 00000000     0        0 2 1 0 20 4 30 10 -1\n"
+        )));
+        // 远端端口是 22 不算
+        assert!(!probe(&format!(
+            "{head}   2: 0100007F:D1F2 0100007F:0016 01 00000000:00000000 00:00000000 00000000     0        0 3 1 0 20 4 30 10 -1\n"
+        )));
+        // IPv6 的监听
+        assert!(probe(&format!(
+            "{head}   0: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 4 1 0 100 0 0 10 0\n"
+        )));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

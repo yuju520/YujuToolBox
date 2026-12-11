@@ -618,6 +618,15 @@ impl JobStatus {
     pub fn is_running(&self) -> bool {
         matches!(self, JobStatus::Running)
     }
+
+    /// 所有步骤都已执行（成功，或只是结果检查未通过）。
+    pub fn all_steps_ran(&self) -> bool {
+        match self {
+            JobStatus::Succeeded => true,
+            JobStatus::Failed(e) => e.starts_with(CHECK_FAILED),
+            _ => false,
+        }
+    }
     pub fn label(&self) -> String {
         match self {
             JobStatus::Running => "运行中".into(),
@@ -639,6 +648,8 @@ pub struct Job {
     pub commands: Vec<String>,
     pub status: JobStatus,
     pub lines: VecDeque<String>,
+    /// 超过 [`MAX_JOB_LINES`] 后丢弃的最早输出行数。
+    pub dropped: usize,
     pub started: Instant,
     /// 开始执行的时间（用于导出记录）。
     pub started_at: std::time::SystemTime,
@@ -659,6 +670,7 @@ impl Job {
     fn push(&mut self, line: String) {
         if self.lines.len() >= MAX_JOB_LINES {
             self.lines.pop_front();
+            self.dropped += 1;
         }
         self.lines.push_back(line);
         self.last_output = Instant::now();
@@ -770,6 +782,7 @@ impl JobManager {
             commands,
             status: JobStatus::Running,
             lines: VecDeque::new(),
+            dropped: 0,
             started: Instant::now(),
             last_output: Instant::now(),
             started_at: std::time::SystemTime::now(),
@@ -928,6 +941,24 @@ impl JobManager {
     }
 }
 
+/// 结果检查未通过时任务失败原因的前缀（界面据此判断步骤其实都已执行完）。
+pub const CHECK_FAILED: &str = "结果检查未通过";
+
+thread_local! {
+    /// 当前结果汇总（[`Step::Report`]）中检查未通过的说明，见 [`report_failed`]。
+    static REPORT_FAILURES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 结果汇总中发现修改没有生效时调用（由 `report::fail` 调用）：任务的步骤照常执行完，
+/// 最终状态标记为失败，命令行的退出码也随之非零。
+pub fn report_failed(reason: &str) {
+    REPORT_FAILURES.with(|f| f.borrow_mut().push(reason.to_string()));
+}
+
+fn take_report_failures() -> Vec<String> {
+    REPORT_FAILURES.with(|f| std::mem::take(&mut *f.borrow_mut()))
+}
+
 /// 依次执行步骤的公共逻辑；`exec` 负责真正启动进程（后台捕获输出或前台直连终端）。
 fn run_steps(
     steps: &[Step],
@@ -937,6 +968,7 @@ fn run_steps(
     cancelled: &dyn Fn() -> bool,
     exec: ExecFn,
 ) -> JobStatus {
+    use crate::i18n::pick;
     let run_one = |spec: &CommandSpec| -> Result<(), String> {
         // 只有命令行本身加 $ 前缀，写入的文件内容 / 差异原样缩进显示
         for (i, line) in spec
@@ -948,7 +980,7 @@ fn run_steps(
             out(if i == 0 { format!("$ {line}") } else { line });
         }
         if dry_run {
-            out("[演练模式] 未实际执行".to_string());
+            out(pick("[演练模式] 未实际执行", "[dry run] not executed").to_string());
             return Ok(());
         }
         if spec.root && privilege == Privilege::Unavailable {
@@ -962,6 +994,7 @@ fn run_steps(
     };
     let total = steps.iter().filter(|s| matches!(s, Step::Run(_))).count();
     let mut n = 0;
+    let mut check_failures: Vec<String> = Vec::new();
     for step in steps {
         if cancelled() {
             return JobStatus::Cancelled;
@@ -971,31 +1004,42 @@ fn run_steps(
             // 标题为空的内部步骤只在后台记录状态，不输出
             Step::Native(title, f) if title.is_empty() => {
                 if !dry_run && let Err(e) = f(&|_| {}) {
-                    out(format!("! 无法记录执行前的状态：{e:#}"));
+                    out(pick(
+                        format!("! 无法记录执行前的状态：{e:#}"),
+                        format!("! Cannot record the state before running: {e:#}"),
+                    ));
                 }
             }
             Step::Native(title, f) => {
-                out(format!("▶ {title}"));
+                out(format!("▶ {}", crate::i18n::tr_str(title)));
                 if dry_run {
-                    out("[演练模式] 未实际执行".to_string());
+                    out(pick("[演练模式] 未实际执行", "[dry run] not executed").to_string());
                     continue;
                 }
                 if let Err(e) = f(out) {
-                    out(format!("错误: {e:#}"));
-                    out(format!("── ✘ 失败：{title}（{e}）"));
+                    out(pick(format!("错误: {e:#}"), format!("Error: {e:#}")));
+                    out(pick(
+                        format!("── ✘ 失败：{title}（{e}）"),
+                        format!("── ✘ Failed: {} ({e})", crate::i18n::tr_str(title)),
+                    ));
                     return JobStatus::Failed(e.to_string());
                 }
             }
             Step::Report(title, f) => {
                 out(String::new());
-                out(format!("── {title} ──"));
+                out(format!("── {} ──", crate::i18n::tr_str(title)));
                 if dry_run {
-                    out("[演练模式] 未实际执行，没有结果".to_string());
+                    out(pick("[演练模式] 未实际执行，没有结果", "[dry run] not executed, no result").to_string());
                     continue;
                 }
+                take_report_failures();
                 if let Err(e) = f(out) {
-                    out(format!("! 无法读取执行结果：{e:#}"));
+                    out(pick(
+                        format!("! 无法读取执行结果：{e:#}"),
+                        format!("! Cannot read the result: {e:#}"),
+                    ));
                 }
+                check_failures.extend(take_report_failures());
             }
             Step::Run(spec) => {
                 n += 1;
@@ -1003,30 +1047,44 @@ fn run_steps(
                     if cancelled() {
                         return JobStatus::Cancelled;
                     }
-                    out(format!("✘ 失败（{e}）"));
+                    out(pick(format!("✘ 失败（{e}）"), format!("✘ Failed ({})", error_en(&e))));
                     if spec.allow_fail {
-                        out("  这一步允许失败，已忽略并继续".into());
+                        out(pick(
+                            "  这一步允许失败，已忽略并继续",
+                            "  This step may fail; ignored, continuing",
+                        )
+                        .into());
                         continue;
                     }
                     if !spec.rollback.is_empty() {
-                        out("↺ 正在回滚…".into());
+                        out(pick("↺ 正在回滚…", "↺ Rolling back…").into());
                         for r in &spec.rollback {
                             let _ = run_one(r);
                         }
                     }
                     out(String::new());
-                    out(format!("── ✘ 第 {n}/{total} 步失败：{}", spec.summary(privilege)));
-                    out(format!("   原因：{e}"));
+                    out(pick(
+                        format!("── ✘ 第 {n}/{total} 步失败：{}", spec.summary(privilege)),
+                        format!("── ✘ Step {n}/{total} failed: {}", spec.summary(privilege)),
+                    ));
+                    out(pick(format!("   原因：{e}"), format!("   Reason: {}", error_en(&e))));
                     if let Some(hint) = explain_failure(spec, &e) {
-                        out(format!("   说明：{hint}"));
+                        out(pick(format!("   说明：{hint}"), format!("   Note: {hint}")));
                     }
                     if !spec.rollback.is_empty() {
-                        out("   已回滚这一步的修改".into());
+                        out(pick("   已回滚这一步的修改", "   This step's changes were rolled back").into());
                     }
                     if n > 1 {
-                        out(format!("   前 {} 步已经执行，未自动撤销", n - 1));
+                        out(pick(
+                            format!("   前 {} 步已经执行，未自动撤销", n - 1),
+                            format!("   The previous {} step(s) already ran and were not undone", n - 1),
+                        ));
                     }
-                    out("   可在「执行记录」页按 c 复制或 s 保存完整日志".into());
+                    out(pick(
+                        "   可在「执行记录」页按 c 复制或 s 保存完整日志",
+                        "   On the Jobs page press c to copy or s to save the full log",
+                    )
+                    .into());
                     return JobStatus::Failed(e);
                 }
             }
@@ -1034,8 +1092,39 @@ fn run_steps(
     }
     if cancelled() {
         JobStatus::Cancelled
+    } else if let Some(first) = check_failures.first() {
+        // 步骤都执行完了，但结果汇总发现修改没有生效（如服务没有运行）
+        let more = match check_failures.len() {
+            1 => String::new(),
+            k => format!("（共 {k} 项）"),
+        };
+        out(String::new());
+        out(pick(
+            format!("── ✘ 执行完成，但{CHECK_FAILED}：{first}{more}"),
+            format!(
+                "── ✘ Finished, but the result check failed: {first}{}",
+                match check_failures.len() {
+                    1 => String::new(),
+                    k => format!(" ({k} items)"),
+                }
+            ),
+        ));
+        JobStatus::Failed(format!("{CHECK_FAILED}：{first}{more}"))
     } else {
         JobStatus::Succeeded
+    }
+}
+
+/// 失败原因的英文写法（原因本身保持中文，供 [`explain_failure`] 解析）。
+fn error_en(e: &str) -> String {
+    if let Some(code) = e.strip_prefix("退出码 ") {
+        format!("exit code {code}")
+    } else if let Some(rest) = e.strip_prefix("无法启动: ") {
+        format!("cannot start: {rest}")
+    } else if e == "需要 root 权限" {
+        "root privileges required".into()
+    } else {
+        e.to_string()
     }
 }
 
@@ -1621,6 +1710,65 @@ printf '\r[ip]# 正在连接 Sina ⠙ 87%% \r' >&2"#;
         assert!(!job.lines.iter().any(|l| l == "unreachable"));
         assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "restored");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_result_checks_fail_the_job() {
+        use crate::ops::report;
+        let mut jm = JobManager::new(Privilege::Unavailable, false);
+        let check = |ok: bool| {
+            Step::Report(
+                RESULT_TITLE.to_string(),
+                native(move |out| {
+                    if ok {
+                        report::ok(out, "服务已运行");
+                    } else {
+                        report::fail(out, "服务没有运行");
+                    }
+                    Ok(())
+                }),
+            )
+        };
+        // 结果检查未通过：后面的步骤照常执行，任务最终失败
+        let id = jm.spawn_steps(
+            "check",
+            "t",
+            vec![check(false), Step::Run(CommandSpec::shell("echo after")), check(true)],
+        );
+        let job = jm.wait(id, Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(&job.status, JobStatus::Failed(e) if e == "结果检查未通过：服务没有运行"),
+            "{:?}",
+            job.status
+        );
+        assert!(job.status.all_steps_ran());
+        assert!(job.lines.iter().any(|l| l == "after"));
+        assert!(
+            job.lines
+                .iter()
+                .any(|l| l == "── ✘ 执行完成，但结果检查未通过：服务没有运行"),
+            "{:?}",
+            job.lines
+        );
+        // 检查都通过；体检发现的严重问题（crit）不算执行失败
+        let id = jm.spawn_steps(
+            "ok",
+            "t",
+            vec![
+                check(true),
+                Step::Report(
+                    RESULT_TITLE.to_string(),
+                    native(|out| {
+                        report::crit(out, "磁盘快满了");
+                        Ok(())
+                    }),
+                ),
+            ],
+        );
+        let job = jm.wait(id, Duration::from_secs(5)).unwrap();
+        assert_eq!(job.status, JobStatus::Succeeded);
+        // 命令失败仍是普通失败
+        assert!(!JobStatus::Failed("退出码 1".into()).all_steps_ran());
     }
 
     #[test]

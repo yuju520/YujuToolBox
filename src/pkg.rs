@@ -42,10 +42,6 @@ impl PackageManager {
         }
     }
 
-    pub fn detect() -> Option<Self> {
-        Self::detect_with(|b| which(b).is_some())
-    }
-
     pub fn detect_with(has: impl Fn(&str) -> bool) -> Option<Self> {
         Self::ALL.into_iter().find(|pm| has(pm.binary()))
     }
