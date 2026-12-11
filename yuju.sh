@@ -1,4 +1,8 @@
 #!/bin/bash
+# ─────────────────────────────────────────────────────────────
+# 声明：Shell 版 yuju 工具箱已停止维护，不再修复问题或增加功能。
+# 已有用 Rust 重写的新版本，请前往 https://github.com/yuju520/YujuToolBox
+# ─────────────────────────────────────────────────────────────
 # 版本信息
 version="0.0.1"
 
@@ -12,8 +16,13 @@ grey='\e[37m'
 pink='\033[38;5;218m'
 cyan='\033[96m'
 
-# 将脚本安装到全局路径（运行失败静默忽略）
-cp ./yuju.sh /usr/local/bin/yuju > /dev/null 2>&1
+# /usr/local/bin/yuju 是否已是新版（Rust 编译的程序）
+new_yuju_installed() {
+    head -c 4 /usr/local/bin/yuju 2>/dev/null | grep -q ELF
+}
+
+# 将脚本安装到全局路径（运行失败静默忽略）；已安装新版时不覆盖
+new_yuju_installed || cp ./yuju.sh /usr/local/bin/yuju > /dev/null 2>&1
 
 # ─── 公用工具函数 ─────────────────────────────────────────────
 
@@ -26,9 +35,13 @@ break_end() {
     clear
 }
 
-# 重新进入主菜单（用于子菜单快捷返回）
+# 重新进入主菜单（用于子菜单快捷返回）；已安装新版时 yuju 命令是新版，直接回到本脚本菜单
 yuju_sh() {
-    yuju
+    if new_yuju_installed; then
+        yuju_menu
+    else
+        yuju
+    fi
     exit
 }
 
@@ -61,6 +74,10 @@ pkg_install() {
 # ─── 授权检测 ─────────────────────────────────────────────────
 user_authorization="false"
 
+# 授权状态记在已安装的副本里；已安装新版时改记在当前目录的 yuju.sh 里
+yuju_state=/usr/local/bin/yuju
+new_yuju_installed && yuju_state=./yuju.sh
+
 # 用户协议确认
 user_agreement() {
     clear
@@ -75,7 +92,7 @@ user_agreement() {
         echo "已同意"
         user_authorization="true"
         sed -i 's/^user_authorization="false"/user_authorization="true"/' ./yuju.sh 2>/dev/null
-        sed -i 's/^user_authorization="false"/user_authorization="true"/' /usr/local/bin/yuju 2>/dev/null
+        sed -i 's/^user_authorization="false"/user_authorization="true"/' "$yuju_state" 2>/dev/null
         apt install sudo -y
         clear
     else
@@ -86,7 +103,7 @@ user_agreement() {
 
 # 若已安装副本已授权，同步本地文件并更新内存变量
 authorization_check() {
-    if grep -q '^user_authorization="true"' /usr/local/bin/yuju 2>/dev/null; then
+    if grep -q '^user_authorization="true"' "$yuju_state" 2>/dev/null; then
         sed -i 's/^user_authorization="false"/user_authorization="true"/' ./yuju.sh 2>/dev/null
         user_authorization="true"
     fi
@@ -94,7 +111,7 @@ authorization_check() {
 
 # 若已安装副本未授权，则弹出协议确认
 authorization_false() {
-    if grep -q '^user_authorization="false"' /usr/local/bin/yuju 2>/dev/null; then
+    if grep -q '^user_authorization="false"' "$yuju_state" 2>/dev/null; then
         user_agreement
     fi
 }
@@ -1516,6 +1533,7 @@ yuju_menu() {
         echo -e "  |    |____|  ___|   |____| ${white}"
         echo -e "${pink}============================${white}"
         echo -e "${pink}yuju工具箱 【v$version】        输入 ${red}yuju${pink} 可快速启动${white}"
+        echo -e "${yellow}声明：Shell 版已停止维护，新版请前往 https://github.com/yuju520/YujuToolBox${white}"
         show_sysinfo
         echo -e "${pink}============================${white}"
         echo "1. 系统相关->"
@@ -1545,7 +1563,7 @@ yuju_menu() {
                 read -p "确定继续吗？(Y/N): " confirm
                 if [[ "$confirm" == "Y" || "$confirm" == "y" ]]; then
                     clear
-                    rm -f /usr/local/bin/yuju
+                    new_yuju_installed || rm -f /usr/local/bin/yuju
                     rm -f ./yuju.sh
                     echo "脚本已卸载，祝您生活愉快！"
                     exit
