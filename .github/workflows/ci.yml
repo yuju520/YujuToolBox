@@ -3,38 +3,121 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+# 默认只读；只有发布步骤需要写入 Releases
+permissions:
+  contents: read
+
+# 同一分支的运行依次进行，避免同一版本被并发发布两次
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+  # Cargo.toml 声明的最低 Rust 版本（rust-version）
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+      - run: cargo check --locked --all-targets
+
+  # main 分支：Cargo.toml 中的版本还没有发布过时，自动构建并发布到 Releases
+  version:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [test, msrv]
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 与 build.rs 相同：2026.12.7 → v2026.12.07，2026.12.7-2 → v2026.12.07.2
+          ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          base=${ver%%-*}
+          pre=""
+          if [ "$base" != "$ver" ]; then pre=".${ver#*-}"; fi
+          IFS=. read -r y m d <<< "$base"
+          tag=$(printf 'v%s.%02d.%02d%s' "$y" "$m" "$d" "$pre")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "$tag 已经发布过，跳过构建；要发布新版请修改 Cargo.toml 中的版本号"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "将发布 $tag"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: version
+    if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
         target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo install cross --locked
-      - run: cross build --release --target ${{ matrix.target }}
+      - run: cargo install cross --locked --version 0.2.5
+      - run: cross build --locked --release --target ${{ matrix.target }}
       - run: cp target/${{ matrix.target }}/release/yuju yuju-${{ matrix.target }}
+      # 冒烟测试：x86_64 版本可以直接在构建机上运行，版本号应与标签一致
+      - if: matrix.target == 'x86_64-unknown-linux-musl'
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          out=$(./yuju-x86_64-unknown-linux-musl --version)
+          echo "$out"
+          test "$out" = "yuju ${TAG#v}"
       # yuju update 下载后用 .sha256 校验，缺少校验文件时拒绝更新
       - run: sha256sum yuju-${{ matrix.target }} > yuju-${{ matrix.target }}.sha256
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v7
         with:
+          name: yuju-${{ matrix.target }}
+          path: yuju-${{ matrix.target }}*
+          if-no-files-found: error
+
+  # 两种架构都构建成功后才创建 Release，保证发布的文件齐全
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist && cd dist && sha256sum -c *.sha256
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            yuju-${{ matrix.target }}
-            yuju-${{ matrix.target }}.sha256
+            dist/yuju-x86_64-unknown-linux-musl
+            dist/yuju-x86_64-unknown-linux-musl.sha256
+            dist/yuju-aarch64-unknown-linux-musl
+            dist/yuju-aarch64-unknown-linux-musl.sha256
