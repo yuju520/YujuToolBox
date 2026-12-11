@@ -1,6 +1,6 @@
 [package]
 name = "yuju"
-version = "2026.12.7"
+version = "2026.12.10"
 edition = "2024"
 rust-version = "1.88"
 description = "Linux 运维工具箱：系统设置、网络调优、SSH 安全、测试脚本、Docker 与 AI 工具管理（Ratatui TUI）"
