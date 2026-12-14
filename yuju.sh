@@ -7,10 +7,7 @@ cat <<'EOF'
 
   安装新版（x86_64 / aarch64 Linux）：
 
-    url=https://github.com/yuju520/YujuToolBox/releases/latest/download
-    curl -fLo yuju $url/yuju-$(uname -m)-unknown-linux-musl
-    chmod +x yuju && sudo ./yuju install
-    sudo yuju
+    curl -fsSL https://raw.githubusercontent.com/yuju520/YujuToolBox/main/install.sh | sh
 
   如果确实需要使用 Shell 版，可以使用 shell 分支的版本（不再更新）：
 

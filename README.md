@@ -30,12 +30,13 @@
 
 适用于 x86_64 / aarch64 Linux。主要面向 Debian / Ubuntu，RHEL 系（Rocky、Alma、CentOS、Fedora）大部分功能可用。
 
+复制下面一行到服务器上运行，自动识别架构、下载最新版并校验后安装：
+
 ```bash
-url=https://github.com/yuju520/YujuToolBox/releases/latest/download
-curl -fLo yuju $url/yuju-$(uname -m)-unknown-linux-musl
-chmod +x yuju && sudo ./yuju install   # 安装到 /usr/local/bin，之后输入 yuju 即可打开
-sudo yuju
+curl -fsSL https://raw.githubusercontent.com/yuju520/YujuToolBox/main/install.sh | sh
 ```
+
+装好后输入 `yuju` 即可打开（非 root 用户用 `sudo yuju`）。再次运行这行命令即更新到最新版。
 
 > [!TIP]
 > 想先看看效果？`yuju --dry-run` 只展示将要执行的命令，不做任何修改。
@@ -43,7 +44,32 @@ sudo yuju
 更新：`sudo yuju update` · 卸载：`sudo yuju uninstall`（保留配置与执行记录）
 
 > [!NOTE]
-> 旧的 Shell 版已停止维护，存档在 [shell 分支](https://github.com/yuju520/YujuToolBox/tree/shell)。按上面的步骤安装会直接替换旧版的 `yuju` 命令。
+> 旧的 Shell 版已停止维护，存档在 [shell 分支](https://github.com/yuju520/YujuToolBox/tree/shell)。安装新版会直接替换旧版的 `yuju` 命令。
+
+<details>
+<summary>没有 curl、访问 GitHub 困难或想手动安装</summary>
+
+没有 curl 时用 wget：
+
+```bash
+wget -qO- https://raw.githubusercontent.com/yuju520/YujuToolBox/main/install.sh | sh
+```
+
+访问 GitHub 困难时加上下载代理：
+
+```bash
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/yuju520/YujuToolBox/main/install.sh | YUJU_GH_PROXY=https://gh-proxy.com/ sh
+```
+
+手动安装（可先在 [Releases](https://github.com/yuju520/YujuToolBox/releases) 核对 `.sha256`）：
+
+```bash
+url=https://github.com/yuju520/YujuToolBox/releases/latest/download
+curl -fLo yuju $url/yuju-$(uname -m)-unknown-linux-musl
+chmod +x yuju && sudo ./yuju install
+```
+
+</details>
 
 <details>
 <summary>从源码构建</summary>
@@ -161,6 +187,10 @@ src/
 - 界面基于 [Ratatui](https://github.com/ratatui/ratatui)，进度条风格参考 [btop](https://github.com/aristocratos/btop)
 - 提示符使用 [Starship](https://github.com/starship/starship)
 - 测试功能调用的第三方脚本：[IPQuality](https://github.com/xykt/IPQuality) · [NetQuality](https://github.com/xykt/NetQuality) · [HardwareQuality](https://github.com/xykt/HardwareQuality) · [NodeQuality](https://github.com/LloydAsp/NodeQuality) · [network-latency-tester](https://github.com/Cd1s/network-latency-tester) · [TcpQuality](https://github.com/ibsgss/TcpQuality) · [Speedtest CLI](https://www.speedtest.net/apps/cli)
+
+## 🔗 友情链接
+
+- [LINUX DO](https://linux.do/)
 
 ## 📄 许可
 
