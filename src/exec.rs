@@ -10,9 +10,9 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -56,6 +56,10 @@ pub enum OutputFormat {
     /// 容器列表（`docker ps` 与 `docker stats` 的 JSON），转换为中文表格，
     /// 见 [`crate::ops::docker::ContainerTable`]。
     DockerList,
+    /// 输出中的私钥（`-----BEGIN … PRIVATE KEY-----` 到 `-----END … PRIVATE KEY-----`）
+    /// 不显示、不进入执行记录，按编号暂存在内存中，全部步骤结束后由 [`Reveal`] 取出显示一次
+    /// （界面中显示在该功能页模拟终端的最后，命令行中打印在全部输出之后）；其余行原样转发。
+    PrivateKey(u64),
 }
 
 /// 命令输出的转换器：逐行处理，输出结束后可以再补充内容（如汇总表）。
@@ -82,7 +86,138 @@ impl OutputFormat {
             OutputFormat::Speedtest => Box::<crate::ops::bench::SpeedtestView>::default(),
             OutputFormat::Fio => Box::<crate::ops::bench::FioView>::default(),
             OutputFormat::DockerList => Box::<crate::ops::docker::ContainerTable>::default(),
+            OutputFormat::PrivateKey(slot) => Box::new(KeyCapture { slot, key: None }),
         }
+    }
+}
+
+// ─── 私钥暂存 ───────────────────────────────────────────────────
+
+/// 截留私钥的转换器，见 [`OutputFormat::PrivateKey`]。
+struct KeyCapture {
+    slot: u64,
+    /// 正在读取的私钥（已读到 BEGIN 行）。
+    key: Option<Vec<String>>,
+}
+
+fn key_marker(line: &str, edge: &str) -> bool {
+    line.starts_with(edge) && line.ends_with(" PRIVATE KEY-----")
+}
+
+impl LineFormat for KeyCapture {
+    fn line(&mut self, raw: &str) -> Vec<String> {
+        let t = plain(raw).trim().to_string();
+        let Some(key) = self.key.as_mut() else {
+            if key_marker(&t, "-----BEGIN ") {
+                self.key = Some(vec![t]);
+                return Vec::new();
+            }
+            return vec![raw.to_string()];
+        };
+        let end = key_marker(&t, "-----END ");
+        key.push(t);
+        if !end {
+            return Vec::new();
+        }
+        let key = self.key.take().unwrap_or_default().join("\n");
+        put_secret(self.slot, key);
+        vec![
+            crate::i18n::pick(
+                "  （私钥不写入执行记录：全部步骤结束后显示在输出的最后，只显示一次）",
+                "  (The private key is not saved in the job log: it is shown once, at the end of the output, after all steps)",
+            )
+            .to_string(),
+        ]
+    }
+
+    fn finish(&mut self) -> Vec<String> {
+        match self.key.take() {
+            Some(_) => vec![
+                crate::i18n::pick(
+                    "! 私钥输出不完整，已丢弃",
+                    "! The private key output was incomplete and was discarded",
+                )
+                .to_string(),
+            ],
+            None => Vec::new(),
+        }
+    }
+}
+
+/// 暂存的私钥：(编号, 内容)。只在内存中，取出即删除。
+static SECRETS: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+static NEXT_SECRET: AtomicU64 = AtomicU64::new(1);
+
+fn secrets() -> MutexGuard<'static, Vec<(u64, String)>> {
+    SECRETS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 新的暂存编号（生成计划时分配，供 [`OutputFormat::PrivateKey`] 与 [`Reveal`] 使用）。
+pub fn secret_slot() -> u64 {
+    NEXT_SECRET.fetch_add(1, Ordering::Relaxed)
+}
+
+fn put_secret(slot: u64, text: String) {
+    let mut s = secrets();
+    s.retain(|(n, _)| *n != slot);
+    s.push((slot, text));
+}
+
+/// 是否已暂存了该编号的私钥。
+pub fn has_secret(slot: u64) -> bool {
+    secrets().iter().any(|(n, _)| *n == slot)
+}
+
+/// 取出（并删除）暂存的私钥。
+pub fn take_secret(slot: u64) -> Option<String> {
+    let mut s = secrets();
+    let i = s.iter().position(|(n, _)| *n == slot)?;
+    Some(s.remove(i).1)
+}
+
+/// 执行结束后显示一次的私钥：界面中由 [`crate::ui::app::ShownKey`] 显示在模拟终端里，
+/// 命令行中由 [`Reveal::show`] 打印在全部输出之后。私钥都放在最后，窗口较矮时也能直接看到；
+/// 任务日志与执行记录中只有占位说明。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reveal {
+    /// 暂存编号，与生成私钥的命令的 [`OutputFormat::PrivateKey`] 相同。
+    pub slot: u64,
+    /// 显示在私钥上方的说明（保存为哪个文件、怎样登录）。
+    pub lines: Vec<String>,
+}
+
+impl Reveal {
+    /// 私钥是否已经生成、等待显示。
+    pub fn ready(&self) -> bool {
+        has_secret(self.slot)
+    }
+
+    /// 命令行：打印说明与私钥（私钥在最后），并从内存中删除；没有暂存的私钥时不输出。
+    pub fn show(&self) -> bool {
+        use crate::i18n::pick;
+        use std::io::Write;
+        let Some(key) = take_secret(self.slot) else {
+            return false;
+        };
+        println!();
+        println!(
+            "\x1b[1;33m━━ {} ━━\x1b[0m",
+            pick("保存私钥（只显示这一次）", "Save the private key (shown only once)")
+        );
+        for l in &self.lines {
+            println!("{l}");
+        }
+        println!();
+        println!(
+            "\x1b[1;31m{}\x1b[0m",
+            pick(
+                "私钥：从 BEGIN 到 END 完整复制，保存到你自己的电脑",
+                "Private key: copy everything from BEGIN to END and save it on your own computer",
+            )
+        );
+        println!("{key}");
+        let _ = std::io::stdout().flush();
+        true
     }
 }
 
@@ -1671,6 +1806,39 @@ printf '\r[ip]# 正在连接 Sina ⠙ 87%% \r' >&2"#;
         assert_eq!(status, JobStatus::Succeeded);
         assert_eq!(log.iter().filter(|l| l.starts_with("── 容器")).count(), 1, "{log:?}");
         assert!(log.iter().any(|l| l == "warn"), "{log:?}");
+    }
+
+    /// 前台执行时私钥同样被截留：不打印、不进入执行记录，暂存后由 Reveal 显示一次。
+    #[test]
+    fn private_key_is_held_back() {
+        let slot = secret_slot();
+        let spec = CommandSpec::shell(
+            "echo fp; printf '%s\\n' '-----BEGIN OPENSSH PRIVATE KEY-----' AAAA '-----END OPENSSH PRIVATE KEY-----'",
+        )
+        .format(OutputFormat::PrivateKey(slot))
+        .label("keygen");
+        let (status, log) = run_foreground_logged(&[Step::Run(spec)], Privilege::Unavailable, false);
+        assert_eq!(status, JobStatus::Succeeded);
+        let output: Vec<_> = log.iter().filter(|l| !l.starts_with("$ ")).collect();
+        assert!(output.iter().any(|l| *l == "fp"), "{log:?}");
+        assert!(
+            !output.iter().any(|l| l.contains("PRIVATE KEY") || l.contains("AAAA")),
+            "{log:?}"
+        );
+        let reveal = Reveal { slot, lines: vec![] };
+        assert!(reveal.ready());
+        assert_eq!(
+            take_secret(slot).as_deref(),
+            Some("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----")
+        );
+        assert!(!reveal.ready() && !reveal.show(), "只显示一次");
+        // 输出不完整（没有 END 行）：丢弃并提示，不暂存
+        let mut f = OutputFormat::PrivateKey(slot).formatter();
+        assert_eq!(f.line("a"), vec!["a".to_string()]);
+        assert!(f.line("-----BEGIN RSA PRIVATE KEY-----").is_empty());
+        assert!(f.line("MIIE").is_empty());
+        assert!(f.finish()[0].contains("不完整"));
+        assert!(!has_secret(slot));
     }
 
     #[test]

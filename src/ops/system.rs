@@ -6,7 +6,7 @@ use super::{
     Category, Ctx, Family, Input, Item, PickSpec, Plan, Risk, TextSpec, backup, conf_value, enable_now, no_status,
     parse_size, random_u64, service, sysctl_file, valid_tz_name,
 };
-use crate::exec::CommandSpec;
+use crate::exec::{CommandSpec, OutputFormat};
 use crate::system::human_bytes;
 use std::sync::{Arc, Mutex};
 
@@ -2023,8 +2023,14 @@ fn github_keys(user: &str) -> Result<String, String> {
     .map_err(|e| format!("从 GitHub 获取公钥失败：{e}"))
 }
 
-/// 在服务器上生成 ed25519 密钥对：公钥写入 authorized_keys，私钥在终端显示一次后随临时目录删除。
+/// 在服务器上生成 ECDSA P-384 密钥对，公钥写入 authorized_keys。
+///
+/// 私钥不进入执行记录：命令输出中的私钥被截留在内存中（[`OutputFormat::PrivateKey`]），
+/// 全部步骤结束后显示在这次输出的最后，只显示一次（[`crate::exec::Reveal`]）。
+/// 服务器上的临时文件随临时目录删除。sshd 不接受 P-384 公钥时在生成前停止，
+/// 一键优化中随后的「关闭密码登录」也就不会执行。
 pub fn ssh_keygen(ctx: &Ctx, port_override: Option<u16>) -> Result<Plan, String> {
+    use crate::i18n::pick;
     // 缺少 ssh-keygen 时先安装 OpenSSH 客户端
     let install = if ctx.has("ssh-keygen") {
         None
@@ -2052,7 +2058,7 @@ pub fn ssh_keygen(ctx: &Ctx, port_override: Option<u16>) -> Result<Plan, String>
         .collect();
     let host = if host.is_empty() { "server".to_string() } else { host };
     let comment = format!("yuju@{host}");
-    let local = format!("~/.ssh/{}_ed25519", host.split('.').next().unwrap_or("server"));
+    let local = format!("~/.ssh/{}_ecdsa", host.split('.').next().unwrap_or("server"));
     let port = port_override
         .or_else(|| sshd::Config::load(ctx).ok().and_then(|c| c.ports().first().copied()))
         .unwrap_or(22);
@@ -2060,54 +2066,97 @@ pub fn ssh_keygen(ctx: &Ctx, port_override: Option<u16>) -> Result<Plan, String>
         .public
         .as_ref()
         .and_then(|p| p.ipv4.clone())
-        .unwrap_or_else(|| "服务器IP".into());
+        .unwrap_or_else(|| pick("服务器IP", "SERVER_IP").into());
     let owner = if ctx.user_is_self() {
         String::new()
     } else {
         format!("chown {}:{} {} {}\n", ctx.user.uid, ctx.user.gid, q(&dir), q(&path))
     };
+    let slot = crate::exec::secret_slot();
+    // sshd -T 列出生效的公钥算法（需要 root；读不到时不检查）。最后一行 cat 的私钥
+    // 由 OutputFormat::PrivateKey 截留，不显示也不记录
     let script = format!(
         r#"set -e
 umask 077
+sshd_bin=$(command -v sshd || echo /usr/sbin/sshd)
+if [ -x "$sshd_bin" ] && cfg=$("$sshd_bin" -T 2>/dev/null); then
+  algs=$(printf '%s\n' "$cfg" | awk '$1 == "pubkeyacceptedalgorithms" || $1 == "pubkeyacceptedkeytypes" {{ print $2; exit }}')
+  case ",$algs," in
+    ,,|*,ecdsa-sha2-nistp384,*) ;;
+    *) printf '%s\n' {rejected} >&2; exit 1 ;;
+  esac
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-ssh-keygen -q -t ed25519 -N '' -C {comment} -f "$tmp/key"
+ssh-keygen -q -t ecdsa -b 384 -N '' -C {comment} -f "$tmp/key"
 mkdir -p {dir}
 chmod 700 {dir}
 if [ -s {path} ] && [ -n "$(tail -c1 {path})" ]; then echo >> {path}; fi
 cat "$tmp/key.pub" >> {path}
 chmod 600 {path}
-{owner}echo
-echo "========== 私钥：只显示这一次，请完整复制并保存到你自己的电脑 =========="
+{owner}printf '%s\n' {added}
+printf '%s%s\n' {fp} "$(ssh-keygen -lf "$tmp/key.pub")"
 cat "$tmp/key"
-echo "========================================================================"
-echo "公钥指纹：$(ssh-keygen -lf "$tmp/key.pub")"
-echo
-echo "在你的电脑上："
-echo "  1. 把上面从 BEGIN 到 END 的内容保存为 {local}"
-echo "  2. chmod 600 {local}"
-echo "  3. ssh -i {local} -p {port} {user}@{addr}"
-echo "私钥已从服务器删除；建议清空终端回滚记录"
 "#,
         comment = q(&comment),
         dir = q(&dir),
         path = q(&path),
-        user = ctx.user.name,
+        added = q(&pick(
+            format!("公钥已写入 {path}"),
+            format!("Public key added to {path}")
+        )),
+        fp = q(pick("公钥指纹：", "Fingerprint: ")),
+        rejected = q(pick(
+            "sshd 不接受 ECDSA P-384 公钥（生效的 PubkeyAcceptedAlgorithms 中没有 ecdsa-sha2-nistp384），为避免无法登录已停止，没有生成密钥",
+            "sshd does not accept ECDSA P-384 keys (ecdsa-sha2-nistp384 is not in the effective PubkeyAcceptedAlgorithms); stopped without generating a key so you are not locked out",
+        )),
     );
-    let mut cmd = CommandSpec::shell(&script).label(format!("生成 ed25519 密钥对，公钥写入 {path}，显示私钥"));
+    let mut cmd = CommandSpec::shell(&script)
+        .format(OutputFormat::PrivateKey(slot))
+        .label(pick(
+            format!("生成 ECDSA P-384 密钥对，公钥写入 {path}（私钥在全部步骤结束后显示）"),
+            format!("Generate an ECDSA P-384 key pair and add the public key to {path} (the private key is shown after all steps)"),
+        ));
     if !ctx.user_is_self() {
         cmd = cmd.root();
     }
-    let mut p = Plan::new(Risk::Change).foreground();
+    let mut p = Plan::new(Risk::Change);
     if let Some(steps) = install {
         p.runs(steps);
     }
     p.run(cmd);
-    p.note("私钥只在终端显示这一次，随后从服务器删除；关闭窗口前务必保存，否则只能重新生成");
-    p.note("更安全的做法是在自己电脑上运行 ssh-keygen -t ed25519，再选择「手动输入已有公钥」导入公钥");
-    p.note(format!(
-        "确认能用新私钥登录用户 {} 后，再执行「关闭密码登录」",
-        ctx.user.name
+    let user = &ctx.user.name;
+    p.reveal = Some(crate::exec::Reveal {
+        slot,
+        lines: vec![
+            pick("在你的电脑上：", "On your own computer:").to_string(),
+            pick(
+                format!("  1. 把下面从 BEGIN 到 END 的全部内容保存为 {local}（END 行后要有换行，否则 ssh 读不了这个私钥）"),
+                format!("  1. Save everything below, from BEGIN to END, as {local} (keep a newline after the END line, or ssh cannot load the key)"),
+            ),
+            format!("  2. chmod 600 {local}"),
+            pick(
+                format!("  3. 测试登录：ssh -i {local} -p {port} {user}@{addr}"),
+                format!("  3. Test logging in: ssh -i {local} -p {port} {user}@{addr}"),
+            ),
+            pick(
+                "私钥没有留在服务器上，也没有写入执行记录；保存后建议清空终端的回滚记录",
+                "The private key is not kept on the server or in the job log; after saving it, consider clearing the terminal scrollback",
+            )
+            .to_string(),
+        ],
+    });
+    p.note(pick(
+        "私钥不写入执行记录：全部步骤结束后显示在输出的最后，只显示一次，请立即保存，否则只能重新生成",
+        "The private key is not saved in the job log: it is shown once, at the end of the output, after all steps. Save it right away, or you will have to generate a new one",
+    ));
+    p.note(pick(
+        "更安全的做法是在自己电脑上运行 ssh-keygen -t ecdsa -b 384，再在「密钥管理」中选择「手动输入…」粘贴公钥",
+        "Safer: run ssh-keygen -t ecdsa -b 384 on your own computer, then paste the public key via Manual input in Key management",
+    ));
+    p.note(pick(
+        format!("确认能用新私钥登录用户 {user} 后，再执行「关闭密码登录」"),
+        format!("Disable password login only after logging in as {user} with the new key works"),
     ));
     Ok(p)
 }
@@ -3361,15 +3410,132 @@ mod tests {
         let (dir, mut ctx) = fake_root("keygen", &[("/etc/ssh/sshd_config", "Port 2222\n")]);
         // 没有 ssh-keygen 时先安装客户端
         let plan = ssh_key(&ctx, "generate").unwrap();
-        assert!(plan.foreground, "需要前台运行以便复制私钥");
+        // 在模拟终端中执行：私钥被截留，全部步骤结束后在终端显示（说明在前、私钥在最后）
+        assert!(!plan.foreground);
+        let reveal = plan.reveal.as_ref().expect("reveal");
+        let keygen = plan.commands().last().unwrap();
+        assert_eq!(keygen.format, OutputFormat::PrivateKey(reveal.slot));
+        assert!(reveal.lines.iter().any(|l| l.contains("-p 2222")), "{:?}", reveal.lines);
         let t = text(&plan);
         assert!(t.contains("apt-get install -y openssh-client"));
-        assert!(t.contains("ssh-keygen -q -t ed25519"));
+        assert!(t.contains("ssh-keygen -q -t ecdsa -b 384"));
+        assert!(t.contains("pubkeyacceptedalgorithms"), "生成前检查 sshd 是否接受 P-384");
         assert!(t.contains("trap"), "临时目录在退出时删除");
         assert!(t.contains("/root/.ssh/authorized_keys"));
-        assert!(t.contains("-p 2222"));
+        // 私钥是脚本的最后输出，之后没有别的内容
+        assert!(t.contains("cat \"$tmp/key\"\n'"), "{t}");
         ctx.cmds.insert("ssh-keygen".into());
         assert!(!text(&ssh_key(&ctx, "generate").unwrap()).contains("openssh-client"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// sshd 生效的公钥算法里没有 ecdsa-sha2-nistp384 时，生成前就停止（不写入公钥），
+    /// 避免一键优化随后关闭密码登录后无法登录；接受时照常生成（本机没有 ssh-keygen 时跳过）。
+    #[test]
+    fn ssh_keygen_stops_when_sshd_rejects_p384() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::exec::which("ssh-keygen").is_none() {
+            return;
+        }
+        let (dir, mut ctx) = fake_root("keygen-p384", &[("/etc/ssh/sshd_config", "Port 22\n")]);
+        ctx.cmds.insert("ssh-keygen".into());
+        let home = dir.join("home");
+        ctx.user = crate::ops::User {
+            name: "tester".into(),
+            home: home.to_string_lossy().into_owned(),
+            uid: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
+        };
+        let plan = ssh_keygen(&ctx, None).unwrap();
+        let script = plan.commands().last().unwrap().args[1].clone();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let run = |algs: &str| {
+            // 假的 sshd：sshd -T 只输出公钥算法
+            let fake = bin.join("sshd");
+            std::fs::write(
+                &fake,
+                format!("#!/bin/sh\nprintf 'port 22\\npubkeyacceptedalgorithms {algs}\\n'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .env("PATH", path)
+                .output()
+                .unwrap()
+        };
+        let auth = home.join(".ssh/authorized_keys");
+        let out = run("ssh-ed25519,rsa-sha2-512");
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("不接受 ECDSA P-384"));
+        assert!(!auth.exists(), "没有写入公钥");
+        let out = run("ssh-ed25519,ecdsa-sha2-nistp384,rsa-sha2-512");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            std::fs::read_to_string(&auth)
+                .unwrap()
+                .starts_with("ecdsa-sha2-nistp384 ")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 真实运行生成密钥的脚本（本机没有 ssh-keygen 时跳过）：公钥写入目标用户的
+    /// authorized_keys，执行输出中没有私钥，暂存的私钥完整可用（能推导出同一个公钥）。
+    #[test]
+    fn ssh_keygen_holds_back_a_working_private_key() {
+        use crate::exec::{JobManager, JobStatus, Privilege};
+        use std::os::unix::fs::OpenOptionsExt;
+        if crate::exec::which("ssh-keygen").is_none() {
+            return;
+        }
+        let (dir, mut ctx) = fake_root("keygen-run", &[("/etc/ssh/sshd_config", "Port 2222\n")]);
+        ctx.cmds.insert("ssh-keygen".into());
+        let home = dir.join("home");
+        ctx.user = crate::ops::User {
+            name: "tester".into(),
+            home: home.to_string_lossy().into_owned(),
+            uid: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
+        };
+        let plan = ssh_keygen(&ctx, None).unwrap();
+        let reveal = plan.reveal.clone().expect("reveal");
+        let mut jm = JobManager::new(Privilege::Unavailable, false);
+        let id = jm.spawn_steps("keygen", "sys.ssh_key", plan.steps);
+        let job = jm.wait(id, std::time::Duration::from_secs(30)).expect("job");
+        assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.lines);
+        let output: Vec<&String> = job.lines.iter().filter(|l| !l.starts_with("$ ")).collect();
+        assert!(!output.iter().any(|l| l.contains("PRIVATE KEY")), "{output:?}");
+        assert!(output.iter().any(|l| l.contains("SHA256:")), "{output:?}");
+        let auth = std::fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap();
+        assert!(
+            auth.starts_with("ecdsa-sha2-nistp384 ") && auth.contains("yuju@"),
+            "{auth}"
+        );
+        let key = crate::exec::take_secret(reveal.slot).expect("private key held back");
+        assert!(key.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n"), "{key}");
+        assert!(key.ends_with("\n-----END OPENSSH PRIVATE KEY-----"), "{key}");
+        // 按说明保存（END 行后有换行、权限 600）后，ssh-keygen 能读取并推导出写入的公钥
+        let file = dir.join("saved_key");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{key}\n").as_bytes()))
+            .unwrap();
+        let derived = std::process::Command::new("ssh-keygen")
+            .arg("-y")
+            .arg("-f")
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(derived.status.success(), "{}", String::from_utf8_lossy(&derived.stderr));
+        let derived = String::from_utf8_lossy(&derived.stdout);
+        let body = derived.split_whitespace().nth(1).expect("public key body");
+        assert!(auth.contains(body), "{auth}\n{derived}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

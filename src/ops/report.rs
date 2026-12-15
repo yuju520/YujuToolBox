@@ -42,6 +42,17 @@ pub fn info(out: Out, s: impl AsRef<str>) {
     out(format!("  {}", s.as_ref()));
 }
 
+/// 需要用户接着处理的事项的小标题（如「接下来请处理：」）：红色加粗。
+/// 颜色写成 SGR 序列，模拟终端与真实终端都按红色显示，复制或保存执行记录时去掉。
+pub fn todo_head(out: Out, s: impl AsRef<str>) {
+    out(format!("\x1b[1;31m! {}\x1b[0m", s.as_ref()));
+}
+
+/// 需要用户接着处理的事项（列在 [`todo_head`] 下面）：红色。
+pub fn todo(out: Out, s: impl AsRef<str>) {
+    out(format!("\x1b[31m  {}\x1b[0m", s.as_ref()));
+}
+
 /// 运行命令并返回标准输出（失败时为 None）。
 pub fn cmd(program: &str, args: &[&str]) -> Option<String> {
     let o = Command::new(program)

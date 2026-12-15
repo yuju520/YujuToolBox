@@ -1414,10 +1414,6 @@ pub const EN: &[(&str, &str)] = &[
         "This changes how you log in over SSH. Afterwards follow these steps, or you may be locked out of the server:",
     ),
     (
-        "私钥只在终端显示一次，请立即保存",
-        "The private key is shown only once in the terminal; save it right away",
-    ),
-    (
         "将关闭密码登录，之后只能用密钥登录",
         "Password login will be disabled; only key login will work afterwards",
     ),
@@ -1426,4 +1422,33 @@ pub const EN: &[(&str, &str)] = &[
         "PgUp / PgDn or the mouse wheel scroll through the commands and notes below",
     ),
     ("执行结果", "Result"),
+    ("按回车返回 yuju…", "Press Enter to return to yuju…"),
+    (
+        "已把私钥复制到本机剪贴板（终端需支持 OSC 52）；没有复制上时用鼠标选中复制",
+        "Copied the private key to your clipboard (needs a terminal with OSC 52); if nothing was copied, select it with the mouse",
+    ),
+    (
+        "再按一次 Del 清除私钥：清除后无法再次显示，请先确认已保存",
+        "Press Del again to clear the private key: it cannot be shown again, so make sure you saved it",
+    ),
+    ("已清除私钥", "Private key cleared"),
+    (
+        "私钥只显示这一次：保存后按两次 Del 清除，再继续操作",
+        "The private key is shown only this once: save it, press Del twice to clear it, then carry on",
+    ),
+    (
+        "私钥：只显示这一次，不写入执行记录",
+        "Private key: shown only this once, not saved in the job log",
+    ),
+    (
+        "c 复制私钥到本机剪贴板 · 连按两次 Del 清除（清除后无法再显示）",
+        "c copies the private key to your clipboard · press Del twice to clear it (it cannot be shown again)",
+    ),
+    ("c 复制私钥 · Del×2 清除", "c copy key · Del×2 clear"),
+    ("复制私钥", "Copy key"),
+    ("清除私钥", "Clear key"),
+    (
+        "生成的私钥退出后无法再显示，请先确认已保存。",
+        "The generated private key cannot be shown again after quitting; make sure you saved it.",
+    ),
 ];

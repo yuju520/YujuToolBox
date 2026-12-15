@@ -14,7 +14,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 
 use crate::config::Config;
-use crate::exec::{ExecMode, Job, JobManager, JobStatus, Privilege, Step, plan_mode};
+use crate::exec::{ExecMode, Job, JobManager, JobStatus, Privilege, Reveal, Step, plan_mode};
 use crate::i18n::Lang;
 use crate::ops::{self, Category, Ctx, Input, Item, Plan, Risk};
 use crate::pkg::{CATALOG, Category as ToolKind};
@@ -500,6 +500,19 @@ pub struct Foreground {
     pub id: &'static str,
     pub title: String,
     pub steps: Vec<Step>,
+    /// 生成的私钥：前台执行时也不打印，回到界面后显示在本页的模拟终端中。
+    pub reveal: Option<Reveal>,
+}
+
+/// 显示在模拟终端中的私钥：只在生成它的功能页的终端里、该次输出的最后显示，
+/// 不写入执行记录（复制、保存记录时也没有）；按两次 Del 清除、再次执行同一功能
+/// 或退出 yuju 后从内存中删除，之后无法再显示。
+pub struct ShownKey {
+    pub job: crate::exec::JobId,
+    pub origin: &'static str,
+    /// 私钥上方的说明（保存为哪个文件、怎样登录）。
+    pub lines: Vec<String>,
+    pub key: String,
 }
 
 pub struct App {
@@ -541,6 +554,12 @@ pub struct App {
     /// 底栏提示：(文字, 何时消失)。任意按键或点击都会关闭它。
     pub status: Option<(String, Instant)>,
     foreground: Option<Foreground>,
+    /// 正在执行、会生成私钥的后台任务：结束后私钥转入 `keys`，见 [`Reveal`]。
+    reveals: Vec<(crate::exec::JobId, Reveal)>,
+    /// 等待用户保存的私钥（显示在模拟终端中）。
+    pub keys: Vec<ShownKey>,
+    /// 第一次按 Del 的时间：再按一次才清除私钥。
+    key_clear_armed: Option<Instant>,
     pub should_quit: bool,
     /// 本帧可点击区域，绘制时填充；后登记的优先命中。
     pub hits: RefCell<Vec<(Rect, Hit)>>,
@@ -605,6 +624,9 @@ impl App {
             latest: Default::default(),
             tool_marks: vec![false; CATALOG.len()],
             foreground: None,
+            reveals: Vec::new(),
+            keys: Vec::new(),
+            key_clear_armed: None,
             should_quit: false,
             hits: RefCell::new(Vec::new()),
             list_offset: Cell::new(0),
@@ -932,6 +954,14 @@ impl App {
     }
 
     fn on_job_done(&mut self, id: crate::exec::JobId) {
+        // 任务生成了私钥（无论成功、失败还是取消）：显示在本页模拟终端的最后
+        let key_ready = match self.reveals.iter().position(|(j, _)| *j == id) {
+            Some(i) => {
+                let (_, r) = self.reveals.remove(i);
+                self.keep_key(id, r)
+            }
+            None => false,
+        };
         let Some(job) = self.jobs.get(id) else { return };
         // AI 处理完成后按新的状态重新给出默认勾选
         if job.origin == "ai.fix" || job.origin == "ai.cli" {
@@ -966,7 +996,13 @@ impl App {
                 .iter()
                 .skip(start)
                 .find(|l| l.starts_with(prefix))
-                .map(|l| l.trim_start_matches(prefix).trim().to_string())
+                // 汇总标题以冒号结尾（如「已完成 3 项：」），状态栏中去掉
+                .map(|l| {
+                    l.trim_start_matches(prefix)
+                        .trim()
+                        .trim_end_matches(['：', ':'])
+                        .to_string()
+                })
         };
         let msg = match &job.status {
             JobStatus::Succeeded => match headline("✔") {
@@ -980,7 +1016,100 @@ impl App {
             JobStatus::Cancelled => format!("■ {} {}", job.title, crate::i18n::tr("已取消")),
             JobStatus::Running => return,
         };
+        if key_ready {
+            let name = job.title.clone();
+            return self.notify(crate::i18n::pick(
+                format!("{msg} · 私钥显示在「{name}」的模拟终端中（只显示一次）"),
+                format!(
+                    "{msg} · the private key is shown in the {} terminal (only once)",
+                    crate::i18n::tr_str(&name)
+                ),
+            ));
+        }
         self.notify(msg);
+    }
+
+    /// 取出任务生成的私钥，交给界面显示；没有生成时返回 false。
+    fn keep_key(&mut self, job: crate::exec::JobId, r: Reveal) -> bool {
+        let Some(key) = crate::exec::take_secret(r.slot) else {
+            return false;
+        };
+        let Some(origin) = self.jobs.get(job).map(|j| j.origin) else {
+            return false;
+        };
+        self.keys.push(ShownKey {
+            job,
+            origin,
+            lines: r.lines,
+            key,
+        });
+        // 让生成私钥的页面从输出末尾（私钥所在处）开始显示
+        if let Some(idx) = ops::find(origin).and_then(|i| page_of(i.category)) {
+            self.pages[idx].scroll = 0;
+        }
+        true
+    }
+
+    /// 当前页模拟终端中要显示的私钥：只在生成它的功能页显示（执行记录页不显示）。
+    pub fn shown_key(&self) -> Option<&ShownKey> {
+        if !matches!(self.current_page(), Page::Cat(_)) {
+            return None;
+        }
+        let job = self.shown_job()?;
+        if job.status.is_running() {
+            return None;
+        }
+        self.keys.iter().find(|k| k.job == job.id)
+    }
+
+    /// 正在模拟终端中查看私钥（焦点在功能页）：终端最大化，按键只用于复制、清除与滚动。
+    pub fn key_view(&self) -> bool {
+        self.focus == Focus::Content && self.shown_key().is_some()
+    }
+
+    /// 复制当前显示的私钥到本地剪贴板（OSC 52），末尾带换行，保存后可直接使用。
+    fn copy_key(&mut self) {
+        let Some(key) = self.shown_key().map(|k| format!("{}\n", k.key)) else {
+            return;
+        };
+        self.clipboard = Some(key);
+        self.notify(crate::i18n::tr(
+            "已把私钥复制到本机剪贴板（终端需支持 OSC 52）；没有复制上时用鼠标选中复制",
+        ));
+    }
+
+    /// 清除当前显示的私钥：要连按两次 Del，防止误删。
+    fn clear_key(&mut self) {
+        let Some(job) = self.shown_key().map(|k| k.job) else {
+            return;
+        };
+        let armed = self
+            .key_clear_armed
+            .take()
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        if !armed {
+            self.key_clear_armed = Some(Instant::now());
+            return self.notify(crate::i18n::tr(
+                "再按一次 Del 清除私钥：清除后无法再次显示，请先确认已保存",
+            ));
+        }
+        self.keys.retain(|k| k.job != job);
+        self.page_state_mut().scroll = 0;
+        self.notify(crate::i18n::tr("已清除私钥"));
+    }
+
+    /// 模拟终端显示私钥时的按键：c 复制、Del 清除、↑↓ PgUp PgDn 滚动；
+    /// 其余操作先提示保存并清除私钥（列表这时被终端遮住）。
+    fn key_view_key(&mut self, key: KeyEvent) {
+        let scroll = &mut self.page_state_mut().scroll;
+        match key.code {
+            KeyCode::Char('c') => self.copy_key(),
+            KeyCode::Delete | KeyCode::Char('d') => self.clear_key(),
+            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_add(1),
+            KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_sub(1),
+            KeyCode::Left | KeyCode::Esc => self.focus = Focus::Sidebar,
+            _ => self.notify_brief(crate::i18n::tr("私钥只显示这一次：保存后按两次 Del 清除，再继续操作")),
+        }
     }
 
     /// 某功能最近一次执行记录。
@@ -1065,7 +1194,12 @@ impl App {
         match mode {
             ExecMode::Blocked => {}
             ExecMode::Background => {
-                self.jobs.spawn_steps(item.name(), id, plan.steps);
+                // 再次执行同一功能：上一次的私钥不会再显示，从内存中删除
+                self.keys.retain(|k| k.origin != id);
+                let job = self.jobs.spawn_steps(item.name(), id, plan.steps);
+                if let Some(r) = plan.reveal {
+                    self.reveals.push((job, r));
+                }
                 self.reset_output(id);
             }
             ExecMode::Foreground => {
@@ -1073,9 +1207,15 @@ impl App {
                     id,
                     title: item.name().to_string(),
                     steps: plan.steps,
+                    reveal: plan.reveal,
                 });
             }
         }
+    }
+
+    /// 还没保存、或正在生成的私钥（退出时提醒）。
+    pub fn unsaved_keys(&self) -> usize {
+        self.keys.len() + self.reveals.len()
     }
 
     /// 让对应页面显示最新输出。
@@ -1094,7 +1234,11 @@ impl App {
     }
 
     pub fn finish_foreground(&mut self, fg: &Foreground, status: JobStatus, log: Vec<String>) {
+        self.keys.retain(|k| k.origin != fg.id);
         let id = self.jobs.record_foreground(&fg.title, fg.id, &fg.steps, status, log);
+        if let Some(r) = fg.reveal.clone() {
+            self.keep_key(id, r);
+        }
         self.reset_output(fg.id);
         self.on_job_done(id);
         self.refresh_ctx();
@@ -1197,6 +1341,9 @@ impl App {
         let output = self.showing_output();
         if Self::scroll_key(&mut self.page_state_mut().scroll, key, output) {
             return;
+        }
+        if self.shown_key().is_some() {
+            return self.key_view_key(key);
         }
         if let Some((item, options)) = self.inline_multi() {
             match key.code {
@@ -1368,7 +1515,7 @@ impl App {
     /// 打开退出确认：没有运行中的任务时默认选中「退出」，按 Enter 即退出。
     fn try_quit(&mut self) {
         self.modal = Some(Modal::Quit {
-            ok: self.jobs.running() == 0,
+            ok: self.jobs.running() == 0 && self.unsaved_keys() == 0,
         });
     }
 
@@ -2247,6 +2394,7 @@ impl App {
                     id: "reboot",
                     title: "重启系统".into(),
                     steps,
+                    reveal: None,
                 });
             }
         }
@@ -3038,6 +3186,95 @@ mod tests {
         app.tick();
     }
 
+    /// 后台任务输出的私钥不进入执行记录（复制、保存的记录里也没有）；任务结束后（失败也一样）
+    /// 只显示在本页模拟终端的最后：c 复制、连按两次 Del 清除，执行记录页不显示。
+    #[test]
+    fn private_key_is_shown_once_in_terminal() {
+        use crate::exec::{CommandSpec, OutputFormat};
+        let (_d, mut app) = app_with("reveal", &[]);
+        app.jobs.dry_run = false;
+        let secret = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----";
+        // 脚本里拆开写私钥文字：命令行本身（$ 开头的一行）也会写进执行记录
+        let run = |app: &mut App, fail: bool| {
+            select(app, 0, "sys.ssh_key");
+            let slot = crate::exec::secret_slot();
+            let script = format!(
+                "echo before; printf '%s %s\\n' '-----BEGIN OPENSSH PRIVATE' 'KEY-----'; \
+                 printf '%s%s\\n' b3BlbnNz aC1rZXk; printf '%s %s\\n' '-----END OPENSSH PRIVATE' 'KEY-----'; \
+                 echo after; {}",
+                if fail { "exit 3" } else { "true" }
+            );
+            let mut plan = ops::Plan::new(Risk::Change);
+            plan.run(
+                CommandSpec::shell(&script)
+                    .format(OutputFormat::PrivateKey(slot))
+                    .label("生成密钥对"),
+            );
+            plan.reveal = Some(Reveal {
+                slot,
+                lines: vec!["说明".into()],
+            });
+            app.execute("sys.ssh_key", plan, ExecMode::Background);
+            assert_eq!(app.unsaved_keys(), 1, "正在生成的私钥退出时也要提醒");
+            wait_jobs(app);
+            assert!(!crate::exec::has_secret(slot), "交给界面后不再暂存");
+            let job = app.job_for("sys.ssh_key").expect("job");
+            assert_eq!(matches!(job.status, JobStatus::Failed(_)), fail);
+            let log = job.lines.iter().cloned().collect::<Vec<_>>().join("\n");
+            assert!(log.contains("before") && log.contains("after"), "{log}");
+            assert!(
+                !log.contains("PRIVATE KEY") && !log.contains("b3BlbnNzaC1rZXk"),
+                "{log}"
+            );
+        };
+        run(&mut app, false);
+        // 状态栏写明私钥显示在哪里
+        let status = app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains("私钥显示在「"), "{status}");
+        let shown = app.shown_key().expect("私钥显示在本页模拟终端中");
+        assert_eq!(shown.key, secret);
+        assert_eq!(shown.lines, ["说明"]);
+        let first = shown.job;
+        // 显示私钥时功能列表被终端遮住：其他按键不执行功能，只提示先保存
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        // c 复制私钥（末尾带换行，保存后 ssh 可直接读取）
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(app.clipboard.take(), Some(format!("{secret}\n")));
+        // 退出时提醒私钥还没保存
+        app.try_quit();
+        assert!(matches!(app.modal, Some(Modal::Quit { ok: false })));
+        app.modal = None;
+        // 执行记录页不显示私钥，c 复制的记录里也没有
+        app.switch_page(JOBS_PAGE);
+        app.focus = Focus::Content;
+        assert!(app.shown_key().is_none());
+        app.handle_key(key(KeyCode::Char('c')));
+        let copied = app.clipboard.take().expect("复制执行记录");
+        assert!(copied.contains("before"), "{copied}");
+        assert!(
+            !copied.contains("PRIVATE KEY") && !copied.contains("b3BlbnNzaC1rZXk"),
+            "{copied}"
+        );
+        // 再次执行同一功能：上一次的私钥从内存中删除；失败时生成的私钥同样显示
+        run(&mut app, true);
+        assert_eq!(app.keys.len(), 1);
+        let shown = app.shown_key().expect("失败时也显示");
+        assert_ne!(shown.job, first);
+        // 连按两次 Del 才清除，清除后无法再显示
+        app.handle_key(key(KeyCode::Delete));
+        assert!(app.shown_key().is_some(), "按一次 Del 不清除");
+        app.handle_key(key(KeyCode::Delete));
+        assert!(app.shown_key().is_none());
+        assert_eq!(app.unsaved_keys(), 0);
+        app.try_quit();
+        assert!(matches!(app.modal, Some(Modal::Quit { ok: true })));
+        app.modal = None;
+        // 清除后恢复功能列表的按键：Enter 再次打开该功能
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.modal.is_some());
+    }
+
     /// 切到功能所在的分类页并选中它（`_page` 保留以兼容旧调用，按功能分类自动定位）。
     fn select(app: &mut App, _page: usize, id: &str) {
         if !app.focus_item(id) {
@@ -3243,22 +3480,65 @@ mod tests {
             })
         ));
         app.handle_key(key(KeyCode::Esc));
-        // 生成密钥对仍在终端前台显示私钥（不进入执行记录）
+        // 生成密钥对也在模拟终端中执行：私钥不进入执行记录，任务结束后显示在本页模拟终端的最后
         select(&mut app, 0, "sys.ssh_key");
         app.handle_key(key(KeyCode::Enter));
         app.handle_key(key(KeyCode::Char('2')));
         assert!(matches!(
             app.modal,
             Some(Modal::Confirm {
-                mode: ExecMode::Foreground,
+                mode: ExecMode::Background,
                 ..
             })
         ));
         app.handle_key(key(KeyCode::Char('y')));
-        let fg = app.take_foreground().expect("foreground request");
-        assert_eq!(fg.id, "sys.ssh_key");
-        app.finish_foreground(&fg, JobStatus::Succeeded, Vec::new());
+        assert!(app.take_foreground().is_none());
+        wait_jobs(&mut app);
         assert!(app.job_for("sys.ssh_key").is_some());
+        // 演练模式没有真正生成私钥：不显示，退出时也不提醒
+        assert!(app.shown_key().is_none());
+        assert_eq!(app.unsaved_keys(), 0);
+        // 需要输入 sudo 密码时整个任务在前台（真实终端）执行：那里不打印私钥，
+        // 回到界面后显示在本页模拟终端的最后
+        let slot = crate::exec::secret_slot();
+        let mut plan = ops::Plan::new(Risk::Change);
+        plan.run(crate::exec::CommandSpec::new("true", ["x"]).root());
+        plan.reveal = Some(Reveal {
+            slot,
+            lines: Vec::new(),
+        });
+        app.execute("sys.ssh_key", plan.clone(), ExecMode::Foreground);
+        let fg = app.take_foreground().expect("foreground request");
+        assert!(fg.reveal.is_some());
+        // 没有生成私钥（例如前台执行失败）：不显示
+        app.finish_foreground(&fg, JobStatus::Failed("退出码 1".into()), Vec::new());
+        assert!(app.shown_key().is_none());
+        // 前台输出经同一个格式化器：私钥被截下，日志里只有占位说明
+        app.execute("sys.ssh_key", plan, ExecMode::Foreground);
+        let fg = app.take_foreground().expect("foreground request");
+        let mut fmt = crate::exec::OutputFormat::PrivateKey(slot).formatter();
+        let mut log: Vec<String> = [
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "QUJD",
+            "-----END OPENSSH PRIVATE KEY-----",
+        ]
+        .into_iter()
+        .flat_map(|l| fmt.line(l))
+        .collect();
+        log.extend(fmt.finish());
+        assert!(!log.join("\n").contains("QUJD"), "{log:?}");
+        app.finish_foreground(&fg, JobStatus::Succeeded, log);
+        select(&mut app, 0, "sys.ssh_key");
+        let shown = app.shown_key().expect("回到界面后显示");
+        assert!(shown.key.contains("QUJD"));
+        assert!(
+            !app.job_for("sys.ssh_key")
+                .unwrap()
+                .lines
+                .iter()
+                .any(|l| l.contains("QUJD"))
+        );
+        app.keys.clear();
         // 没有提权方式时阻止需要 root 的操作（演练模式除外）
         app.jobs.privilege = Privilege::Unavailable;
         app.jobs.dry_run = false;

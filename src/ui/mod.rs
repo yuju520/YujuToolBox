@@ -85,16 +85,26 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> anyhow::Result<(
         if let Some(action) = app.take_foreground() {
             suspend()?;
             println!("\x1b[1m▶ {}\x1b[0m", action.title);
+            // 生成的私钥这里不打印：回到界面后显示在本页的模拟终端中
             let (status, log) = run_foreground_logged(&action.steps, app.privilege(), app.jobs.dry_run);
-            print!("\n\x1b[2m{} · 按回车返回 yuju…\x1b[0m", status.label());
-            let _ = io::stdout().flush();
-            let mut line = String::new();
-            let _ = io::stdin().read_line(&mut line);
+            print!(
+                "\n\x1b[2m{} · {}\x1b[0m",
+                status.label(),
+                crate::i18n::tr("按回车返回 yuju…")
+            );
+            wait_enter();
             resume(terminal)?;
             app.finish_foreground(&action, status, log);
         }
     }
     Ok(())
+}
+
+/// 等待用户在终端按回车。
+fn wait_enter() {
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
 }
 
 fn suspend() -> io::Result<()> {

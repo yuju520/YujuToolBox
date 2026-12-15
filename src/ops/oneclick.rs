@@ -270,8 +270,8 @@ fn plan(ctx: &Ctx, input: &str) -> Result<Plan, String> {
         if keygen {
             todo.push(
                 pick(
-                    "确认已保存终端中显示的私钥（只显示一次）",
-                    "Make sure you saved the private key shown in the terminal (shown only once)",
+                    "私钥显示在下方（只显示一次）：完整保存到自己的电脑，再用它测试登录",
+                    "The private key is shown below (only once): save all of it on your computer, then use it to test logging in",
                 )
                 .to_string(),
             );
@@ -279,9 +279,9 @@ fn plan(ctx: &Ctx, input: &str) -> Result<Plan, String> {
         let reboot = std::path::Path::new("/var/run/reboot-required").exists();
         if !todo.is_empty() {
             out(String::new());
-            report::warn(out, pick("接下来请处理：", "Next, please:"));
+            report::todo_head(out, pick("接下来请处理：", "Next, please:"));
             for (i, t) in todo.iter().enumerate() {
-                report::info(out, format!("{}. {t}", i + 1));
+                report::todo(out, format!("{}. {t}", i + 1));
             }
         }
         if reboot {
@@ -306,7 +306,10 @@ fn plan(ctx: &Ctx, input: &str) -> Result<Plan, String> {
         ));
     }
     if key_added {
-        total.note("私钥只在终端显示一次，请立即保存");
+        total.note(crate::i18n::pick(
+            "私钥不写入执行记录：全部步骤结束后显示在输出的最后，只显示一次，请立即保存",
+            "The private key is not saved in the job log: it is shown once, at the end of the output, after all steps; save it right away",
+        ));
     }
     if password_ok {
         total.note("将关闭密码登录，之后只能用密钥登录");
@@ -374,7 +377,13 @@ mod tests {
         let p = plan(&ctx, "fail2ban,ssh_port,ssh_key,ssh_password").unwrap();
         let t = text(&p);
         assert_eq!(p.risk, Risk::Danger);
-        assert!(p.foreground, "生成密钥需要前台显示私钥");
+        // 整个任务留在模拟终端中执行，私钥在全部步骤结束后单独显示
+        assert!(!p.foreground);
+        assert!(
+            p.reveal
+                .as_ref()
+                .is_some_and(|r| r.lines.iter().any(|l| l.contains("ssh -i")))
+        );
         // 同一次写入同时包含新端口与关闭密码登录
         assert_eq!(t.matches("cat > /etc/ssh/sshd_config").count(), 1, "{t}");
         assert!(t.contains("PasswordAuthentication no"));
@@ -386,7 +395,8 @@ mod tests {
         assert!(t.contains(&format!("Port {port}")));
         // fail2ban 与登录提示使用新端口
         assert!(t.contains(&format!("port = {port}")), "{t}");
-        assert!(t.contains(&format!("-p {port}")));
+        let reveal = p.reveal.as_ref().expect("reveal");
+        assert!(reveal.lines.iter().any(|l| l.contains(&format!("-p {port}"))));
         // 结果汇总：SSH 一节与最后的总结
         assert!(t.contains("report"), "{t}");
         // 生成密钥在修改 sshd 之前

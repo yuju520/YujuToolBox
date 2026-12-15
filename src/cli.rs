@@ -243,6 +243,10 @@ fn plan_cmd(
     println!();
     let status = run_foreground(&plan.steps, privilege, dry_run);
     println!("{}", status.label());
+    // 生成的私钥放在全部输出的最后显示（不进入执行记录）
+    if let Some(r) = &plan.reveal {
+        r.show();
+    }
     Ok(if status == JobStatus::Succeeded {
         ExitCode::SUCCESS
     } else {

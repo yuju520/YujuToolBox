@@ -446,6 +446,8 @@ pub struct Plan {
     pub foreground: bool,
     /// 执行前需要用户知道的事项。
     pub notes: Vec<String>,
+    /// 生成了私钥：全部步骤结束后在终端前台显示一次（不进入执行记录）。
+    pub reveal: Option<crate::exec::Reveal>,
 }
 
 impl Plan {
@@ -455,6 +457,7 @@ impl Plan {
             risk,
             foreground: false,
             notes: Vec::new(),
+            reveal: None,
         }
     }
 
@@ -519,6 +522,9 @@ impl Plan {
         self.risk = self.risk.max(other.risk);
         self.foreground |= other.foreground;
         self.notes.extend(other.notes);
+        if other.reveal.is_some() {
+            self.reveal = other.reveal;
+        }
     }
 
     pub fn commands(&self) -> impl Iterator<Item = &CommandSpec> {
@@ -650,6 +656,7 @@ const PROBE_CMDS: &[&str] = &[
     "timedatectl",
     "hostnamectl",
     "sshd",
+    "ssh-keygen",
     "ufw",
     "firewall-cmd",
     "semanage",

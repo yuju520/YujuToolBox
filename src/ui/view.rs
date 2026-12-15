@@ -8,7 +8,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use super::app::{App, Focus, Hit, ListKind, Modal, PAGE_KEYS, PAGES, Page, Tab};
+use super::app::{App, Focus, Hit, ListKind, Modal, PAGE_KEYS, PAGES, Page, ShownKey, Tab};
 use super::theme::Theme;
 use super::widgets;
 use crate::exec::{ExecMode, Job, JobStatus, Privilege, Step};
@@ -149,7 +149,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     .areas(f.area());
     draw_overview(f, app, top);
     app.narrow.set(main.width < NARROW_WIDTH);
-    let body = if app.narrow.get() {
+    // 显示私钥时模拟终端最大化：不显示功能栏（← / Esc 返回），概览只留两行（见 main_min）
+    let full = app.narrow.get() || app.key_view();
+    let body = if full {
         // 窄屏：主菜单与功能页分开显示，← / Esc 返回主菜单，→ / Enter 进入功能页
         if app.focus == Focus::Sidebar {
             draw_sidebar(f, app, main);
@@ -164,7 +166,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     };
     if let Some(body) = body {
         draw_body(f, app, body);
-        if app.narrow.get() {
+        if full {
             back_button(f, app, body);
         }
     }
@@ -627,6 +629,16 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
         }
         _ => {}
     }
+    // 模拟终端显示私钥时只有这些按键（其余按键只提示先保存并清除私钥）
+    if app.key_view() {
+        return vec![
+            ("c", "复制私钥"),
+            ("Del×2", "清除私钥"),
+            ("↑↓/PgUp/Dn", "滚动"),
+            ("←/Esc", "返回"),
+            ("q", "退出"),
+        ];
+    }
     let mut v = if app.focus == Focus::Sidebar {
         vec![("↑↓", "选择分类"), ("→/Enter", "进入")]
     } else {
@@ -677,6 +689,7 @@ fn hint_code(k: &str) -> Option<ratatui::crossterm::event::KeyCode> {
         "Esc" | "←/Esc" | "n/Esc" => KeyCode::Esc,
         "←" => KeyCode::Left,
         "Space" => KeyCode::Char(' '),
+        "Del×2" => KeyCode::Delete,
         _ if k.chars().count() == 1 => KeyCode::Char(k.chars().next()?),
         _ => return None,
     })
@@ -1183,7 +1196,10 @@ fn strip_plan(ih: u16, budget: u16) -> Option<OvPlan> {
 /// 概览下方至少给功能区保留的高度。窄屏进入分类后只显示控制台（功能列表、说明与终端
 /// 上下排列），需要更多行，概览改用更紧凑的写法。
 fn main_min(app: &App, area: Rect) -> u16 {
-    if area.width >= NARROW_WIDTH {
+    if app.key_view() {
+        // 显示私钥：概览只留两行（无边框的合并栏），其余都给模拟终端
+        area.height.saturating_sub(3)
+    } else if area.width >= NARROW_WIDTH {
         MAIN_MIN_H
     } else if app.focus == Focus::Content {
         MAIN_NARROW_CONSOLE_H
@@ -2017,6 +2033,19 @@ pub(super) fn status_icon(t: &Theme, s: &JobStatus) -> (&'static str, Color) {
 }
 
 pub(super) fn draw_output(f: &mut Frame, t: &Theme, job: Option<&Job>, scroll: usize, area: Rect, empty: &str) {
+    draw_output_with(f, t, job, scroll, area, empty, None);
+}
+
+/// 同 [`draw_output`]；`key` 为这次执行生成的私钥时，接在输出的最后显示（不在执行记录中）。
+pub(super) fn draw_output_with(
+    f: &mut Frame,
+    t: &Theme,
+    job: Option<&Job>,
+    scroll: usize,
+    area: Rect,
+    empty: &str,
+    key: Option<&ShownKey>,
+) {
     let Some(job) = job else {
         f.render_widget(
             Paragraph::new(empty.to_string())
@@ -2045,7 +2074,7 @@ pub(super) fn draw_output(f: &mut Frame, t: &Theme, job: Option<&Job>, scroll: u
             format!("… (long output: the earliest {} lines were not kept)", job.dropped),
         )
     });
-    let rows: Vec<Vec<(String, Style)>> = dropped
+    let mut rows: Vec<Vec<(String, Style)>> = dropped
         .iter()
         .map(|d| vec![(d.clone(), dim(t))])
         .chain(job.lines.iter().flat_map(|l| {
@@ -2053,6 +2082,9 @@ pub(super) fn draw_output(f: &mut Frame, t: &Theme, job: Option<&Job>, scroll: u
             wrap_spans(ansi_spans(t, l, base), inner.width.max(4) as usize, base)
         }))
         .collect();
+    if let Some(k) = key {
+        rows.extend(key_rows(t, k, inner.width.max(4) as usize));
+    }
     // 运行中较长时间没有新输出（例如等待服务启动）：最后一行显示「仍在执行」，
     // 避免用户以为卡住而退出
     let waiting = job.quiet_for(Duration::from_secs(3)).filter(|_| inner_h > 1);
@@ -2125,6 +2157,33 @@ pub(super) fn draw_output(f: &mut Frame, t: &Theme, job: Option<&Job>, scroll: u
         b = b.title_bottom(Line::from(format!(" {}{e} ", tr("失败："))).right_aligned().fg(t.red));
     }
     f.render_widget(Paragraph::new(lines).block(b), area);
+}
+
+/// 模拟终端中私钥的显示：说明在前、私钥在最后（窗口较矮时也能看到私钥）。
+/// 私钥逐行原样显示，不缩进；宽度不够时按宽度截成多段（换行不影响 OpenSSH 读取）。
+fn key_rows(t: &Theme, k: &ShownKey, width: usize) -> Vec<Vec<(String, Style)>> {
+    let mut rows: Vec<Vec<(String, Style)>> = vec![Vec::new()];
+    let mut text = |s: &str, style: Style| rows.extend(wrap_spans(vec![(s.to_string(), style)], width, style));
+    text(
+        &format!("━━ {} ━━", tr("私钥：只显示这一次，不写入执行记录")),
+        Style::default().fg(t.red).bold(),
+    );
+    for l in &k.lines {
+        text(l, Style::default().fg(t.fg));
+    }
+    text(
+        tr("c 复制私钥到本机剪贴板 · 连按两次 Del 清除（清除后无法再显示）"),
+        Style::default().fg(t.yellow),
+    );
+    rows.push(Vec::new());
+    let style = Style::default().fg(t.title);
+    for line in k.key.lines() {
+        let chars: Vec<char> = line.chars().collect();
+        for part in chars.chunks(width.max(1)) {
+            rows.push(vec![(part.iter().collect(), style)]);
+        }
+    }
+    rows
 }
 
 /// 用时：1 分钟内显示到 0.1 秒，之后显示为「3分12秒」。
@@ -3548,9 +3607,11 @@ fn draw_exec_shell(f: &mut Frame, app: &App, ok: bool) {
 fn draw_quit(f: &mut Frame, app: &App, ok: bool) {
     let t = &app.theme;
     let running = app.jobs.running();
-    let area = centered(f.area(), 52, 7);
+    // 生成的私钥还没有清除（或正在生成）：退出后无法再显示
+    let keys = app.unsaved_keys() > 0;
+    let area = centered(f.area(), 52, if keys { 8 } else { 7 });
     // 平时用主题强调色；有任务在运行时用黄色提醒
-    let color = if running > 0 { t.yellow } else { t.accent };
+    let color = if running > 0 || keys { t.yellow } else { t.accent };
     let block = popup(f, t, area, tr("退出"), color);
     let text = if running > 0 {
         crate::i18n::pick(
@@ -3560,10 +3621,17 @@ fn draw_quit(f: &mut Frame, app: &App, ok: bool) {
     } else {
         tr("确定退出 YujuToolBox 吗？").to_string()
     };
-    f.render_widget(
-        Paragraph::new(vec![Line::from(""), Line::from(text).alignment(Alignment::Center)]).block(block),
-        area,
-    );
+    let mut lines = vec![Line::from(""), Line::from(text).alignment(Alignment::Center)];
+    if keys {
+        lines.push(
+            Line::styled(
+                tr("生成的私钥退出后无法再显示，请先确认已保存。"),
+                Style::default().fg(t.red),
+            )
+            .alignment(Alignment::Center),
+        );
+    }
+    f.render_widget(Paragraph::new(lines).block(block), area);
     let ok_label = if running > 0 { " 终止并退出 " } else { " 退出 " };
     draw_buttons_focus(f, app, area, Some(ok_label), " 返回 ", color, Some(ok));
 }
@@ -4866,6 +4934,130 @@ mod tests {
             let line = meter_row(&t, w, "CPU", 50.0, "4 核", 11);
             assert_eq!(line.width(), w, "width {w}");
         }
+    }
+
+    /// 一键优化在本页的模拟终端中显示输出；结尾「接下来请处理」及其事项用红色显示。
+    #[test]
+    fn oneclick_todo_is_red_in_terminal() {
+        use crate::ops::report;
+        let mut a = fixed_app();
+        let page = PAGES
+            .iter()
+            .position(|p| *p == Page::Cat(ops::Category::OneClick))
+            .unwrap();
+        a.switch_page(page);
+        a.focus = Focus::Content;
+        let lines = std::cell::RefCell::new(Vec::new());
+        let out = |l: String| lines.borrow_mut().push(l);
+        report::ok(&out, "已完成 1 项：");
+        report::warn(&out, "跳过「时区修改」：示例");
+        report::todo_head(&out, "接下来请处理：");
+        report::todo(&out, "1. 私钥会在最后单独显示");
+        let steps = lines.take().into_iter().map(crate::exec::Step::Say).collect();
+        let id = a.jobs.spawn_steps("一键优化", "oneclick", steps);
+        a.jobs.wait(id, std::time::Duration::from_secs(5));
+        let buf = render_buf(&a, 140, 44);
+        let text = render(&a, 140, 44);
+        // 找到某段文字在屏幕上的第一个格子，返回它的前景色
+        let color_of = |needle: &str| {
+            let row = text
+                .lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{text}"));
+            let first = needle.chars().next().unwrap().to_string();
+            let x = (0..buf.area.width)
+                .find(|&x| {
+                    buf[(x, row as u16)].symbol() == first
+                        && (x..buf.area.width)
+                            .map(|x| buf[(x, row as u16)].symbol())
+                            .collect::<String>()
+                            .replace(' ', "")
+                            .starts_with(&needle.replace(' ', ""))
+                })
+                .unwrap();
+            buf[(x, row as u16)].fg
+        };
+        assert_eq!(color_of("接下来请处理"), a.theme.red, "{text}");
+        assert_eq!(color_of("1. 私钥会在最后单独显示"), a.theme.red);
+        assert_eq!(color_of("跳过「时区修改」"), a.theme.yellow, "其他提醒仍是黄色");
+        assert_eq!(color_of("已完成 1 项"), a.theme.green);
+    }
+
+    /// 生成的私钥显示在一键优化页模拟终端的最后：终端占满整个区域，常见窗口尺寸下
+    /// 私钥每一行都完整可见；执行记录页（及其复制、保存）中没有私钥。
+    #[test]
+    fn generated_key_is_shown_last_in_terminal() {
+        let mut a = fixed_app();
+        let page = PAGES
+            .iter()
+            .position(|p| *p == Page::Cat(ops::Category::OneClick))
+            .unwrap();
+        a.switch_page(page);
+        a.focus = Focus::Content;
+        let steps = (1..=30).map(|i| Step::Say(format!("输出第 {i} 行"))).collect();
+        let id = a.jobs.spawn_steps("一键优化", "oneclick", steps);
+        a.jobs.wait(id, Duration::from_secs(5));
+        // 与 ECDSA P-384 私钥同样大小：BEGIN、8 行内容（每行最多 70 列）、END
+        let body: Vec<String> = (0..8)
+            .map(|i| {
+                let c = (b'A' + i as u8) as char;
+                c.to_string().repeat(if i == 7 { 24 } else { 70 })
+            })
+            .collect();
+        let key = ["-----BEGIN OPENSSH PRIVATE KEY-----".to_string()]
+            .into_iter()
+            .chain(body.iter().cloned())
+            .chain(["-----END OPENSSH PRIVATE KEY-----".to_string()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        a.keys.push(ShownKey {
+            job: id,
+            origin: "oneclick",
+            lines: vec![
+                "在你的电脑上：".into(),
+                "  1. 把下面从 BEGIN 到 END 的全部内容保存为 ~/.ssh/web-01_ecdsa".into(),
+                "  2. chmod 600 ~/.ssh/web-01_ecdsa".into(),
+            ],
+            key,
+        });
+        assert!(a.shown_key().is_some());
+        // 终端最大化（不显示功能栏与标签页，概览只留两行）：78×20 起私钥完整可见
+        for (w, h) in [(78, 20), (80, 24), (100, 30), (140, 44)] {
+            let text = render(&a, w, h);
+            let rows: Vec<&str> = text.lines().collect();
+            let row_of = |needle: &str| rows.iter().position(|r| r.contains(needle));
+            let begin = row_of("-----BEGIN OPENSSH PRIVATE KEY-----").unwrap_or_else(|| panic!("{w}x{h}\n{text}"));
+            let end = row_of("-----END OPENSSH PRIVATE KEY-----").unwrap_or_else(|| panic!("{w}x{h}\n{text}"));
+            assert_eq!(end, begin + 9, "私钥每行完整显示、中间不折行 {w}x{h}\n{text}");
+            for line in &body {
+                assert!(
+                    rows[begin..end].iter().any(|r| r.contains(line.as_str())),
+                    "{w}x{h}\n{text}"
+                );
+            }
+            // 私钥是输出的最后一部分：END 下面紧接着终端的下边框
+            assert!(
+                rows[end + 1].contains('─') || rows[end + 1].contains('╰'),
+                "{w}x{h}\n{text}"
+            );
+            assert!(text.contains("c 复制私钥"), "{w}x{h}\n{text}");
+            assert!(!text.contains("⚙ 系统"), "不显示功能栏 {w}x{h}\n{text}");
+            let footer = rows.last().unwrap();
+            assert!(
+                footer.contains("Del×2 清除私钥") && !footer.contains("Enter"),
+                "{footer}"
+            );
+        }
+        // 焦点回到功能栏：恢复原来的布局（私钥仍在本页，回来后继续显示）
+        a.focus = Focus::Sidebar;
+        assert!(render(&a, 140, 44).contains("⚙ 系统"));
+        a.focus = Focus::Content;
+        // 执行记录页显示同一个任务，但没有私钥
+        a.switch_page(crate::ui::app::JOBS_PAGE);
+        assert!(a.shown_key().is_none());
+        let text = render(&a, 140, 44);
+        assert!(text.contains("输出第 30 行"), "{text}");
+        assert!(!text.contains("PRIVATE KEY") && !text.contains(&body[0]), "{text}");
     }
 
     /// 窗口变窄时信息框先压缩、后隐藏：任何宽度都不崩溃，网络列尽量保留，

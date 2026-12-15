@@ -12,7 +12,9 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
 use super::app::{App, Focus, Hit, ListKind, Page, TOOLBOX_ACTIONS, Tab, tool_rows};
 use super::theme::Theme;
-use super::view::{cjk_wrap, dim, display_width, draw_output, draw_preview, job_icon, pad, plan_lines, titled};
+use super::view::{
+    cjk_wrap, dim, display_width, draw_output, draw_output_with, draw_preview, job_icon, pad, plan_lines, titled,
+};
 use crate::i18n::{pick, tr, tr_str};
 use crate::ops;
 use crate::ops::aicheck::Verdict;
@@ -41,6 +43,10 @@ pub(super) fn draw_console(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(block, area);
     if inner.height < 4 || inner.width < 20 {
         return;
+    }
+    // 显示私钥时模拟终端占满整个功能页（不显示标签页），私钥尽量完整显示
+    if app.key_view() && app.tab().is_items() {
+        return draw_items_tab(f, app, inner);
     }
     draw_tabs(f, app, cat, Rect::new(inner.x, inner.y, inner.width, 1));
     // 标签页下方的分隔线；高度紧张时省掉，把这一行留给内容
@@ -745,6 +751,12 @@ fn draw_items_tab(f: &mut Frame, app: &App, body: Rect) {
     let detail = item
         .map(|i| cjk_wrap(item_detail(app, i, inner_w, compact), inner_w))
         .unwrap_or_default();
+    // 这次执行生成了私钥：模拟终端占满整个区域，私钥在最后，尽量完整显示
+    if let Some(item) = item
+        && app.shown_key().is_some()
+    {
+        return draw_terminal_pane(f, app, item, true, body);
+    }
     let (list_area, detail_area, lower) = side_layout(body, n, detail.len() as u16 + 2, output);
     draw_items_list(f, app, &items, list_area);
     let Some(item) = item else { return };
@@ -916,7 +928,21 @@ fn draw_terminal_pane(f: &mut Frame, app: &App, item: &'static ops::Item, output
         return;
     }
     if output {
-        draw_output(f, t, app.job_for(item.id), app.page_state().scroll, inner, "");
+        let key = app.shown_key();
+        draw_output_with(f, t, app.job_for(item.id), app.page_state().scroll, inner, "", key);
+        // 显示私钥时，按键写在终端下边框上
+        if key.is_some() {
+            let hint = format!(" {} ", tr("c 复制私钥 · Del×2 清除"));
+            let w = display_width(&hint) as u16;
+            if area.width > w + 4 {
+                f.buffer_mut().set_string(
+                    area.x + area.width - w - 2,
+                    area.y + area.height - 1,
+                    &hint,
+                    Style::default().fg(t.yellow).bold(),
+                );
+            }
+        }
     } else if draw_preview(f, app, inner) {
         // 还有没显示的命令：提示写在终端下边框上，不占用内容行
         let hint = format!(" {} ", tr("PgDn 查看更多"));
