@@ -8,6 +8,11 @@ refresh_ms = 1000
 # 也可用 `yuju --theme light` 或环境变量 YUJU_THEME 临时指定；运行中按 T 切换
 theme = "auto"
 
+# 流量图画法：auto | dots（点线，上下行同图）| bars（柱图，上下行各占一段）
+# auto 在手机终端 Termux 中使用 bars，其他终端使用 dots；在 tmux、mosh 中识别不到 Termux。
+# 流量图显示成方框或奇怪的图标，说明终端字体缺少点线用的盲文字符，请设为 bars
+chart = "auto"
+
 # 界面语言：zh（中文，默认）或 en（English）；运行中按 L 或点击左下角的语言切换，
 # 切换后的选择保存在 ~/.config/yuju/language，并优先于这里的设置
 language = "zh"

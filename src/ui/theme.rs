@@ -13,6 +13,15 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// 解析主题设置；auto（或无法识别的值）返回 `None`，由终端背景决定。
+    pub fn from_setting(setting: &str) -> Option<Self> {
+        match setting.trim().to_ascii_lowercase().as_str() {
+            "dark" | "深色" => Some(Mode::Dark),
+            "light" | "浅色" => Some(Mode::Light),
+            _ => None,
+        }
+    }
+
     pub fn toggle(self) -> Self {
         match self {
             Mode::Dark => Mode::Light,
@@ -206,25 +215,63 @@ pub fn to_256(c: Color) -> Color {
 
 // ─── 探测 ───────────────────────────────────────────────────────
 
-/// 根据配置（auto / dark / light）决定主题。`auto` 时需在原始模式下调用。
-pub fn resolve(setting: &str) -> Mode {
-    match setting.trim().to_ascii_lowercase().as_str() {
-        "dark" | "深色" => Mode::Dark,
-        "light" | "浅色" => Mode::Light,
-        _ => detect(),
+/// Termux 对 DA2（次要设备属性）查询的固定应答：自称 xterm 320，真正的 xterm 早已是更高的版本号。
+/// Google Play 版与 F-Droid / GitHub 版相同；由终端应答，所以经 SSH 连接时也能识别。
+const TERMUX_DA2: &str = "\x1b[>41;320;0c";
+
+/// 启动时向终端查询到的信息。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Probe {
+    /// 背景色（0–1 分量）；没有查询或终端不支持时为 `None`。
+    pub background: Option<(f64, f64, f64)>,
+    /// 终端是手机上的 Termux。
+    pub termux: bool,
+}
+
+impl Probe {
+    fn parse(resp: &str) -> Self {
+        Self {
+            background: parse_osc11(resp),
+            termux: resp.contains(TERMUX_DA2),
+        }
+    }
+
+    /// 按背景色决定主题；没有查到时依次使用 `COLORFGBG` 与深色。
+    pub fn mode(&self) -> Mode {
+        if let Some((r, g, b)) = self.background {
+            return mode_for_rgb(r, g, b);
+        }
+        std::env::var("COLORFGBG")
+            .ok()
+            .and_then(|v| mode_from_colorfgbg(&v))
+            .unwrap_or(Mode::Dark)
     }
 }
 
-pub fn detect() -> Mode {
+/// 向终端查询背景色（`background`）与终端类型（`kind`），都不需要时不发送查询。
+/// 需在原始模式下调用。
+pub fn probe(background: bool, kind: bool) -> Probe {
+    let query = probe_query(background, kind, &std::env::var("TERM").unwrap_or_default());
+    if query.is_empty() {
+        return Probe::default();
+    }
     // 终端总会应答 DA1 且排在最后，正常情况下很快结束；1.5s 上限用于高延迟 SSH。
     // 若应答在放弃等待后才到达，会被 crossterm 当作按键解析并卡住输入，所以宁可多等。
-    if let Some((r, g, b)) = query_background(Duration::from_millis(1500)) {
-        return mode_for_rgb(r, g, b);
+    query_terminal(&query, Duration::from_millis(1500))
+        .map(|resp| Probe::parse(&resp))
+        .unwrap_or_default()
+}
+
+/// 要发送的查询。Termux 的 TERM 是 xterm-256color，其他类型（tmux、Linux 控制台等）不必询问终端类型。
+fn probe_query(background: bool, kind: bool, term: &str) -> String {
+    let mut q = String::new();
+    if background {
+        q.push_str("\x1b]11;?\x1b\\");
     }
-    std::env::var("COLORFGBG")
-        .ok()
-        .and_then(|v| mode_from_colorfgbg(&v))
-        .unwrap_or(Mode::Dark)
+    if kind && term.starts_with("xterm") {
+        q.push_str("\x1b[>c");
+    }
+    q
 }
 
 /// 亮度 > 0.5 视为浅色背景。
@@ -257,9 +304,9 @@ pub fn parse_osc11(resp: &str) -> Option<(f64, f64, f64)> {
     Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
-/// 向终端查询背景色。同时发送 DA1 查询：所有终端都会应答 DA1，
-/// 若先收到 DA1 应答说明终端不支持 OSC 11，可立即结束等待。
-fn query_background(timeout: Duration) -> Option<(f64, f64, f64)> {
+/// 发送查询并返回收到的应答。末尾附带 DA1 查询：所有终端都会应答 DA1，且按顺序应答，
+/// 收到它就说明前面的查询已应答完（或终端不支持），可立即结束等待。
+fn query_terminal(query: &str, timeout: Duration) -> Option<String> {
     use std::io::{IsTerminal, Write};
     use std::os::fd::AsFd;
 
@@ -268,7 +315,8 @@ fn query_background(timeout: Duration) -> Option<(f64, f64, f64)> {
         return None;
     }
     let mut out = std::io::stdout();
-    out.write_all(b"\x1b]11;?\x1b\\\x1b[c").ok()?;
+    out.write_all(query.as_bytes()).ok()?;
+    out.write_all(b"\x1b[c").ok()?;
     out.flush().ok()?;
 
     let deadline = Instant::now() + timeout;
@@ -291,12 +339,12 @@ fn query_background(timeout: Duration) -> Option<(f64, f64, f64)> {
         }
         buf.extend_from_slice(&chunk[..n]);
         let text = String::from_utf8_lossy(&buf);
-        // DA1 应答形如 ESC [ ? ... c，它总是排在 OSC 应答之后
+        // DA1 应答形如 ESC [ ? ... c，它总是排在其他应答之后（DA2 的应答以 ESC [ > 开头）
         let da1_done = text.find("\x1b[?").is_some_and(|i| text[i..].contains('c'));
         if da1_done {
             // 丢弃同一批次中可能残留的字节，避免进入 crossterm 的输入解析
             let _ = nix::sys::termios::tcflush(stdin.as_fd(), nix::sys::termios::FlushArg::TCIFLUSH);
-            return parse_osc11(&text);
+            return Some(text.into_owned());
         }
     }
 }
@@ -352,8 +400,32 @@ mod tests {
 
     #[test]
     fn explicit_settings_skip_detection() {
-        assert_eq!(resolve("light"), Mode::Light);
-        assert_eq!(resolve(" DARK "), Mode::Dark);
+        assert_eq!(Mode::from_setting("light"), Some(Mode::Light));
+        assert_eq!(Mode::from_setting(" DARK "), Some(Mode::Dark));
+        assert_eq!(Mode::from_setting("auto"), None);
+        // 主题与流量图都指定了时不发送查询
+        assert_eq!(probe_query(false, false, "xterm-256color"), "");
+        assert_eq!(probe_query(true, false, "xterm-256color"), "\x1b]11;?\x1b\\");
+        // 只在 TERM 为 xterm* 时询问终端类型
+        assert_eq!(probe_query(false, true, "xterm-256color"), "\x1b[>c");
+        assert_eq!(probe_query(false, true, "linux"), "");
+        assert_eq!(probe_query(false, true, "tmux-256color"), "");
+    }
+
+    #[test]
+    fn recognizes_termux() {
+        // Termux：支持 OSC 11 与 DA2，最后是 DA1
+        let p = Probe::parse("\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[>41;320;0c\x1b[?64;1;2;6;9;15;18;21;22c");
+        assert!(p.termux);
+        assert_eq!(p.mode(), Mode::Dark);
+        // 真正的 xterm、tmux 与不应答 DA2 的终端
+        for other in [
+            "\x1b[>41;390;0c\x1b[?64;1;2;6;9;15;16;17;18;21;22;28c",
+            "\x1b[>84;0;0c\x1b[?1;2;4c",
+            "\x1b[?62;c",
+        ] {
+            assert!(!Probe::parse(other).termux, "{other:?}");
+        }
     }
 
     #[test]

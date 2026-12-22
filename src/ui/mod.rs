@@ -24,6 +24,7 @@ use crate::exec::run_foreground_logged;
 use app::App;
 
 /// 启动界面。`theme_setting` 为 auto / dark / light；auto 会在进入原始模式后查询终端背景色。
+/// 流量图画法（配置 `chart`）为 auto 时一并查询终端类型，在 Termux 中改用柱图。
 pub fn run(mut app: App, theme_setting: &str) -> anyhow::Result<()> {
     let mut terminal = ratatui::try_init()?;
     // 界面语言：界面中选过的语言优先，其次是配置文件（明确写了非默认的语言时）；
@@ -32,7 +33,15 @@ pub fn run(mut app: App, theme_setting: &str) -> anyhow::Result<()> {
     let configured = crate::i18n::Lang::from_code(&app.config.language).filter(|l| *l != crate::i18n::Lang::Zh);
     crate::i18n::set_lang(saved.or(configured).unwrap_or(crate::i18n::Lang::Zh));
     app.start_welcome(saved.is_none() && configured.is_none(), !welcome::accepted());
-    app.theme = theme::Theme::new(theme::resolve(theme_setting));
+    let mode = theme::Mode::from_setting(theme_setting);
+    let chart = widgets::ChartStyle::from_setting(&app.config.chart);
+    let probe = theme::probe(mode.is_none(), chart.is_none());
+    app.chart = chart.unwrap_or(if probe.termux {
+        widgets::ChartStyle::Bars
+    } else {
+        widgets::ChartStyle::Dots
+    });
+    app.theme = theme::Theme::new(mode.unwrap_or_else(|| probe.mode()));
     app.theme.truecolor = theme::supports_truecolor();
     app.start_public_lookup();
     app.prime();

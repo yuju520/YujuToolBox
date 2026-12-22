@@ -137,6 +137,7 @@ yuju --dry-run run oneclick          # 演练一键优化，不做修改
 ```toml
 refresh_ms = 1000          # 概览刷新间隔（毫秒）
 theme = "auto"             # 主题：auto | dark | light
+chart = "auto"             # 流量图：auto | dots（点线）| bars（柱图）；显示成奇怪图标时改为 bars
 language = "zh"            # 界面语言：zh | en
 
 [network]

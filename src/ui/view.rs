@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListSt
 
 use super::app::{App, Focus, Hit, ListKind, Modal, PAGE_KEYS, PAGES, Page, ShownKey, Tab};
 use super::theme::Theme;
-use super::widgets;
+use super::widgets::{self, ChartStyle};
 use crate::exec::{ExecMode, Job, JobStatus, Privilege, Step};
 use crate::i18n::{tr, tr_str};
 use crate::ops::{self, Input, Plan, Risk};
@@ -1729,8 +1729,16 @@ fn draw_traffic(f: &mut Frame, app: &App, s: &Snapshot, area: Rect) {
     if inner.height == 0 || inner.width < 8 {
         return;
     }
-    // 两行以上：第一行写速率与累计，下面是上下行共用纵轴的点状折线图
-    if !traffic_chart(f.buffer_mut(), t, inner, [&hist[0], &hist[1]], [rx_total, tx_total]) {
+    // 两行以上：第一行写速率与累计，下面是点状折线图或柱状图
+    let hist = [hist[0].as_slice(), hist[1].as_slice()];
+    let buf = f.buffer_mut();
+    let total_shown = traffic_head(buf, t, inner, hist, [rx_total, tx_total]);
+    let chart = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+    match app.chart {
+        ChartStyle::Dots => traffic_dots(buf, t, chart, hist),
+        ChartStyle::Bars => traffic_bars(buf, t, chart, hist),
+    }
+    if !total_shown {
         totals_on_border(f, t, area, &full_title, &traffic_totals(rx_total, tx_total));
     }
 }
@@ -1792,31 +1800,11 @@ fn traffic_one_line(t: &Theme, width: usize, now: [f64; 2], total: &str) -> (Vec
     (vec![(0, form[0].clone(), rx_s), (half, form[1].clone(), tx_s)], false)
 }
 
-/// 上下行画在同一张点状图里（下行蓝、上行粉），纵轴见 traffic_scale。
-fn dots(
-    buf: &mut ratatui::buffer::Buffer,
-    t: &Theme,
-    chart: Rect,
-    hist: [&[f64]; 2],
-    (top, scale): (f64, widgets::Scale),
-) {
-    let series = [
-        widgets::DotSeries {
-            data: hist[0],
-            color: t.rx,
-        },
-        widgets::DotSeries {
-            data: hist[1],
-            color: t.tx,
-        },
-    ];
-    widgets::dot_chart(buf, chart, &series, top, scale);
-}
-
 /// 点状图的纵轴：可见范围内较大的峰值（顶部留 12% 余量）与刻度；
 /// 上下行相差 20 倍以上时用对数刻度，否则小的那条会贴在底部看不出起伏。
 fn traffic_scale(hist: [&[f64]; 2], width: usize) -> (f64, widgets::Scale) {
-    let peaks = hist.map(|h| traffic_peak(h, width));
+    // 每列画两个样本
+    let peaks = hist.map(|h| traffic_peak(h, width * 2));
     let (big, small) = (peaks[0].max(peaks[1]), peaks[0].min(peaks[1]));
     let scale = if big / small > 20.0 {
         widgets::Scale::Log { floor: 1024.0 }
@@ -1831,44 +1819,16 @@ fn axis_label(v: f64) -> String {
     if v < 1.0 { "0".into() } else { human_bytes(v as u64) }
 }
 
-/// 上下行流量的折线图：第一行为当前速率与累计流量，下方为共用纵轴的曲线。
-///
-/// 下行蓝、上行粉，都是盲文点连成的线，线下方不填充；两者相差 20 倍以上时改用对数刻度
-/// （纵轴中间的刻度随之变为几何中值），否则小的那条会贴在底部看不出起伏。
-/// 返回累计流量是否已写在标题行。
-fn traffic_chart(
-    buf: &mut ratatui::buffer::Buffer,
-    t: &Theme,
-    area: Rect,
-    hist: [&[f64]; 2],
-    totals: [u64; 2],
-) -> bool {
+/// 流量图上方的一行：当前上下行速率，宽度够时加上比特写法与累计流量。
+/// 返回累计流量是否已写在这一行。
+fn traffic_head(buf: &mut ratatui::buffer::Buffer, t: &Theme, area: Rect, hist: [&[f64]; 2], totals: [u64; 2]) -> bool {
     let width = area.width as usize;
     let now = hist.map(|h| h.last().copied().unwrap_or(0.0));
     let rx_s = Style::default().fg(t.rx).bold();
     let tx_s = Style::default().fg(t.tx).bold();
     let dim_s = Style::default().fg(t.dim);
 
-    // 纵轴刻度宽度先按完整刻度估算，确定曲线宽度后再取可见范围内的峰值
-    let rows = area.height as usize - 1;
-    let guess_w = width.saturating_sub(6).max(1);
-    let (top, scale) = traffic_scale(hist, guess_w);
-    // 刻度标在所在行的中心
-    let at_row = |row: usize| {
-        let r = 1.0 - (row as f64 * 4.0 + 1.5) / (rows * 4 - 1) as f64;
-        axis_label(scale.value_at(r.clamp(0.0, 1.0), top))
-    };
-    let mut labels: Vec<(usize, String)> = vec![(0, axis_label(top)), (rows - 1, "0".into())];
-    if rows >= 3 {
-        let mid = (rows - 1) / 2;
-        labels.push((mid, at_row(mid)));
-    }
-    // 曲线至少保留 16 列，放不下纵轴时不画
-    let label_w = labels.iter().map(|l| display_width(&l.1)).max().unwrap_or(1);
-    let show_axis = rows >= 2 && width >= label_w + 1 + 16;
-    let lw = if show_axis { label_w } else { 0 };
-
-    // 标题行：依次精简，直到放得下
+    // 依次精简，直到放得下
     let (r, x) = (human_rate(now[0]), human_rate(now[1]));
     let (rb, xb) = (bit_rate(now[0]), bit_rate(now[1]));
     let (tot_rx, tot_tx) = (human_bytes(totals[0]), human_bytes(totals[1]));
@@ -1906,14 +1866,40 @@ fn traffic_chart(
         let rx0 = area.x + (width - display_width(&rights[ri])) as u16;
         buf.set_string(rx0, area.y, &rights[ri], dim_s);
     }
+    total_shown
+}
 
-    // 纵轴
+/// 上下行流量的折线图，两条线共用左侧的纵轴。
+///
+/// 下行蓝、上行粉，都是盲文点连成的线，线下方不填充；两者相差 20 倍以上时改用对数刻度
+/// （纵轴中间的刻度随之变为几何中值），否则小的那条会贴在底部看不出起伏。
+fn traffic_dots(buf: &mut ratatui::buffer::Buffer, t: &Theme, area: Rect, hist: [&[f64]; 2]) {
+    let width = area.width as usize;
+    let rows = area.height as usize;
+    // 纵轴刻度宽度先按完整刻度估算，确定曲线宽度后再取可见范围内的峰值
+    let guess_w = width.saturating_sub(6).max(1);
+    let (top, scale) = traffic_scale(hist, guess_w);
+    // 刻度标在所在行的中心
+    let at_row = |row: usize| {
+        let r = 1.0 - (row as f64 * 4.0 + 1.5) / (rows * 4 - 1) as f64;
+        axis_label(scale.value_at(r.clamp(0.0, 1.0), top))
+    };
+    let mut labels: Vec<(usize, String)> = vec![(0, axis_label(top)), (rows - 1, "0".into())];
+    if rows >= 3 {
+        let mid = (rows - 1) / 2;
+        labels.push((mid, at_row(mid)));
+    }
+    // 曲线至少保留 16 列，放不下纵轴时不画
+    let label_w = labels.iter().map(|l| display_width(&l.1)).max().unwrap_or(1);
+    let show_axis = rows >= 2 && width >= label_w + 1 + 16;
+    let lw = if show_axis { label_w } else { 0 };
+
     let chart_x = area.x + if show_axis { lw as u16 + 1 } else { 0 };
-    let chart = Rect::new(chart_x, area.y + 1, area.width - (chart_x - area.x), rows as u16);
+    let chart = Rect::new(chart_x, area.y, area.width - (chart_x - area.x), area.height);
     if show_axis {
         let off = Style::default().fg(t.off);
         for row in 0..rows {
-            let y = area.y + 1 + row as u16;
+            let y = area.y + row as u16;
             let label = labels.iter().find(|l| l.0 == row);
             if let Some((_, text)) = label {
                 let pad = lw - display_width(text);
@@ -1927,15 +1913,53 @@ fn traffic_chart(
             buf.set_string(area.x + lw as u16, y, tick, off);
         }
     }
-    dots(buf, t, chart, hist, (top, scale));
-    total_shown
+    let series = [
+        widgets::DotSeries {
+            data: hist[0],
+            color: t.rx,
+        },
+        widgets::DotSeries {
+            data: hist[1],
+            color: t.tx,
+        },
+    ];
+    widgets::dot_chart(buf, chart, &series, top, scale);
 }
 
-/// 曲线可见范围内的峰值（至少 1K/s，避免空闲时噪声被放大）。
-fn traffic_peak(hist: &[f64], width: usize) -> f64 {
+/// 上下行分开的柱状图（[`ChartStyle::Bars`]）：下行在上、上行在下，各用各的刻度，
+/// 左侧标出图中的最高速率。只有一行时左右各占一半，不标刻度。
+fn traffic_bars(buf: &mut ratatui::buffer::Buffer, t: &Theme, area: Rect, hist: [&[f64]; 2]) {
+    /// 刻度最长 5 列（如 99.9M）加一列空隙；宽度固定，数值变化时柱图不会左右移动。
+    const LABEL_W: u16 = 6;
+    let parts: [Rect; 2] = if area.height == 1 {
+        Layout::horizontal([Constraint::Fill(1); 2]).spacing(1).areas(area)
+    } else {
+        Layout::vertical([Constraint::Length(area.height.div_ceil(2)), Constraint::Min(0)]).areas(area)
+    };
+    // 柱图至少保留 14 列，放不下时不标刻度
+    let label_w = if area.height > 1 && area.width >= LABEL_W + 14 {
+        LABEL_W
+    } else {
+        0
+    };
+    for ((part, data), color) in parts.into_iter().zip(hist).zip([t.rx, t.tx]) {
+        let chart = Rect::new(part.x + label_w, part.y, part.width - label_w, part.height);
+        // 每列画一个样本
+        let peak = traffic_peak(data, chart.width as usize);
+        if label_w > 0 {
+            // 四舍五入后偶尔多出一列（100.0K），占用空隙即可
+            let text = format!("{:>5}", axis_label(peak));
+            buf.set_string(part.x, part.y, text, Style::default().fg(mix(t.bg, color, 0.7)));
+        }
+        widgets::bar_chart(buf, chart, data, peak, color, t.bg);
+    }
+}
+
+/// 最近 `samples` 个样本的峰值（至少 1K/s，避免空闲时噪声被放大）。
+fn traffic_peak(hist: &[f64], samples: usize) -> f64 {
     hist.iter()
         .rev()
-        .take(width * 2)
+        .take(samples)
         .fold(0.0f64, |m, v| m.max(*v))
         .max(1024.0)
 }
@@ -5203,7 +5227,7 @@ mod tests {
         assert_eq!(crate::ops::bench::estimate_of(&lines), Some("10–20 分钟"), "{lines:?}");
     }
 
-    /// 流量图：上下行画在同一张折线图里，标出当前速率与累计，不显示峰值。
+    /// 流量图（点线）：上下行画在同一张折线图里，标出当前速率与累计，不显示峰值。
     #[test]
     fn traffic_shows_direction_and_rate() {
         let mut a = fixed_app();
@@ -5243,6 +5267,57 @@ mod tests {
         assert_eq!(bit_rate(117_500_000.0), "940 Mbps");
         assert_eq!(bit_rate(1_250_000.0), "10.0 Mbps");
         assert_eq!(bit_rate(2_000.0), "16 Kbps");
+    }
+
+    /// 柱图（Termux 自动使用）：整个界面不出现盲文字符，上下行各占一段、各自顶到最高；默认仍是点线。
+    #[test]
+    fn traffic_bars_without_braille() {
+        let mut a = fixed_app();
+        a.rx_history.clear();
+        a.tx_history.clear();
+        for i in 0..120u64 {
+            a.rx_history.push_back(1_000_000 + (i % 20) * 300_000);
+            a.tx_history.push_back(20_000 + (i % 7) * 5_000);
+        }
+        let braille = |s: &str| s.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c));
+        assert_eq!(a.chart, ChartStyle::Dots);
+        assert!(braille(&render(&a, 140, 40)));
+        a.chart = ChartStyle::Bars;
+        for (w, h) in [
+            (260, 40),
+            (140, 40),
+            (105, 24),
+            (90, 34),
+            (60, 45),
+            (52, 34),
+            (45, 50),
+            (40, 40),
+            (45, 20),
+            (30, 60),
+        ] {
+            let out = render(&a, w, h);
+            if std::env::var_os("YUJU_PRINT").is_some() {
+                println!("── {w}x{h} ──\n{out}");
+            }
+            assert!(!braille(&out), "{w}x{h}\n{out}");
+            assert!(!out.contains('┤') && !out.contains('┴'), "{w}x{h}\n{out}");
+        }
+        // 相差 100 多倍也各用各的刻度，两段都有顶到最高的柱子
+        for (w, h) in [(260, 40), (140, 40), (52, 34)] {
+            let out = render(&a, w, h);
+            assert!(out.contains(" 6.4M ") && out.contains("48.8K "), "{w}x{h}\n{out}");
+            let buf = render_buf(&a, w, h);
+            let full = |c: Color| buf.content().iter().any(|cell| cell.symbol() == " " && cell.bg == c);
+            assert!(full(a.theme.rx) && full(a.theme.tx), "{w}x{h}\n{out}");
+        }
+        // 只有一行图时左右各占一半
+        let area = Rect::new(0, 0, 21, 1);
+        let mut buf = Buffer::empty(area);
+        traffic_bars(&mut buf, &a.theme, area, [&[9e6; 40], &[5e4; 40]]);
+        let bg = |x: u16| buf[(x, 0)].bg;
+        assert_eq!((bg(0), bg(9)), (a.theme.rx, a.theme.rx));
+        assert_eq!(bg(10), Color::Reset);
+        assert_eq!((bg(11), bg(20)), (a.theme.tx, a.theme.tx));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! 自绘小部件，外观参考 btop：`■` 进度条与盲文点状折线图。
+//! 自绘小部件，外观参考 btop：`■` 进度条、盲文点状折线图，以及兼容性更好的方块柱状图。
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -6,6 +6,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::Span;
 
 use super::theme::Theme;
+use super::view::mix;
 
 /// btop 的进度条符号。
 const METER: &str = "■";
@@ -27,6 +28,27 @@ pub fn meter(t: &Theme, pct: f64, width: usize) -> Vec<Span<'static>> {
         }
     }
     spans
+}
+
+/// 流量图的画法。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ChartStyle {
+    /// 盲文点线：上下行画在同一张图里，最细腻，但多数等宽字体没有盲文字符，要靠系统字体补。
+    #[default]
+    Dots,
+    /// 方块柱图：上下行各占一段。有方块字符的字体比有盲文的多得多，用于 Termux。
+    Bars,
+}
+
+impl ChartStyle {
+    /// 解析配置中的 `chart`；auto（或无法识别的值）返回 `None`，由终端决定。
+    pub fn from_setting(setting: &str) -> Option<Self> {
+        match setting.trim().to_ascii_lowercase().as_str() {
+            "dots" | "点线" => Some(Self::Dots),
+            "bars" | "柱图" => Some(Self::Bars),
+            _ => None,
+        }
+    }
 }
 
 // ─── 盲文点状折线图 ─────────────────────────────────────────────
@@ -88,6 +110,45 @@ pub fn dot_chart(buf: &mut Buffer, area: Rect, series: &[DotSeries], max: f64, s
             if let Some(cell) = buf.cell_mut((area.x + col as u16, area.y + row as u16)) {
                 let ch = char::from_u32(0x2800 + all as u32).unwrap_or(' ');
                 cell.set_char(ch).set_fg(color);
+            }
+        }
+    }
+}
+
+// ─── 方块柱状图 ─────────────────────────────────────────────────
+
+/// 自下而上填充 1/8–7/8 的方块字符。
+const EIGHTHS: [char; 7] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇'];
+
+/// 柱状图：每列一个样本（最右为最新），每格 8 级高度，颜色自下而上变亮；
+/// 最矮保留 1/8，空闲时是一条基线。`bg` 为界面背景色。
+///
+/// 满格用带底色的空格，只有柱顶用到方块字符。柱子一律朝上：朝下要靠前景与背景互换，
+/// 用系统字体补字的终端（如 Termux）里字形占不满整格，会露出细线。
+pub fn bar_chart(buf: &mut Buffer, area: Rect, data: &[f64], max: f64, color: Color, bg: Color) {
+    let h = area.height as usize;
+    let max = max.max(f64::EPSILON);
+    for (x, v) in window1(data, area.width as usize).into_iter().enumerate() {
+        let Some(v) = v else { continue };
+        let level = ((v / max).clamp(0.0, 1.0) * (h * 8) as f64).round().max(1.0) as usize;
+        for row in 0..h {
+            // 自下而上第 row 格填充了八分之几
+            let fill = level.saturating_sub(row * 8).min(8);
+            if fill == 0 {
+                break;
+            }
+            let shade = if h == 1 {
+                1.0
+            } else {
+                0.78 + 0.22 * row as f64 / (h - 1) as f64
+            };
+            let c = mix(bg, color, shade);
+            let pos = (area.x + x as u16, area.y + (h - 1 - row) as u16);
+            if let Some(cell) = buf.cell_mut(pos) {
+                match EIGHTHS.get(fill - 1) {
+                    Some(ch) => cell.set_char(*ch).set_fg(c),
+                    None => cell.set_char(' ').set_bg(c),
+                };
             }
         }
     }
@@ -188,6 +249,35 @@ mod tests {
         let log = Scale::Log { floor: 1000.0 };
         assert!((log.value_at(0.5, 1e6) - 31_622.8).abs() < 1.0);
         assert_eq!(log.ratio(10.0, 1e6), 0.0);
+    }
+
+    #[test]
+    fn bar_chart_levels() {
+        let (bg, color) = (Color::Rgb(0, 0, 0), Color::Rgb(200, 100, 50));
+        let area = Rect::new(0, 0, 5, 2);
+        let mut buf = Buffer::empty(area);
+        // 缺 1 个样本 → 0 → 1/4 → 满 → 超出最大值
+        bar_chart(&mut buf, area, &[0.0, 4.0, 16.0, 99.0], 16.0, color, bg);
+        let row = |y: u16| (0..5).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        assert_eq!((row(0).as_str(), row(1).as_str()), ("     ", " ▁▄  "));
+        // 没有样本的列不画；满格是带底色的空格，顶行为原色、下面较暗
+        assert_eq!(buf[(0, 1)].bg, Color::Reset);
+        assert_eq!(buf[(2, 1)].bg, Color::Reset);
+        assert_eq!(buf[(3, 0)].bg, color);
+        assert_eq!(buf[(3, 1)].bg, mix(bg, color, 0.78));
+        assert_eq!(buf[(4, 0)].bg, color);
+        // 只有一行时用原色
+        let one = Rect::new(0, 0, 1, 1);
+        let mut buf = Buffer::empty(one);
+        bar_chart(&mut buf, one, &[7.0], 8.0, color, bg);
+        assert_eq!((buf[(0, 0)].symbol(), buf[(0, 0)].fg), ("▇", color));
+    }
+
+    #[test]
+    fn chart_setting() {
+        assert_eq!(ChartStyle::from_setting("auto"), None);
+        assert_eq!(ChartStyle::from_setting(" Bars "), Some(ChartStyle::Bars));
+        assert_eq!(ChartStyle::from_setting("dots"), Some(ChartStyle::Dots));
     }
 
     #[test]

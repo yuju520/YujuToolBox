@@ -11,6 +11,8 @@ pub struct Config {
     pub refresh_ms: u64,
     /// 界面主题：auto（自动探测终端背景）| dark | light。
     pub theme: String,
+    /// 流量图画法：auto（识别到 Termux 时用柱图，其他终端用点线）| dots（点线）| bars（柱图）。
+    pub chart: String,
     /// 界面语言：zh（中文，默认）| en（English）。在界面中切换后保存在 ~/.config/yuju/language，优先于这里。
     pub language: String,
     pub network: NetworkConfig,
@@ -28,6 +30,7 @@ impl Default for Config {
         Self {
             refresh_ms: 1000,
             theme: "auto".into(),
+            chart: "auto".into(),
             language: "zh".into(),
             network: NetworkConfig::default(),
         }
@@ -83,6 +86,8 @@ mod tests {
         assert_eq!(c.refresh_ms, 250);
         assert!(!c.network.lookup_public_ip);
         assert_eq!(c.theme, "auto");
+        assert_eq!(c.chart, "auto");
+        assert_eq!(Config::parse("chart = \"bars\"").unwrap().chart, "bars");
     }
 
     #[test]

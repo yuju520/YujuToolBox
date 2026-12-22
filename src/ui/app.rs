@@ -532,6 +532,8 @@ pub struct App {
     pub snapshot: Option<Snapshot>,
     pub hints: Vec<hints::Hint>,
     pub theme: super::theme::Theme,
+    /// 流量图画法：启动时按配置与终端决定。
+    pub chart: super::widgets::ChartStyle,
     pub rx_history: VecDeque<u64>,
     pub tx_history: VecDeque<u64>,
     last_sample: Option<Instant>,
@@ -610,6 +612,7 @@ impl App {
             snapshot: None,
             hints: Vec::new(),
             theme: super::theme::Theme::dark(),
+            chart: Default::default(),
             rx_history: VecDeque::new(),
             tx_history: VecDeque::new(),
             last_sample: None,
